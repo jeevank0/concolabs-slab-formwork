@@ -3,4 +3,7 @@
 Add one line for each new element.
 """
 
-from . import example_pad_footing  # noqa: F401
+from . import (
+    example_pad_footing,  # noqa: F401
+    slab_formwork,  # noqa: F401
+)

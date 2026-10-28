@@ -71,9 +71,10 @@ def test_count_defaults_to_one_and_values_must_be_positive():
 
 def test_listed_in_elements_api(client):
     elements = client.get("/api/elements").json()
-    assert [e["key"] for e in elements] == ["example_pad_footing"]
-    assert elements[0]["has_prompt"] is True
-    assert set(elements[0]["schema"]["required"]) == {"mark", "length_m", "width_m", "depth_m"}
+    by_key = {e["key"]: e for e in elements}
+    assert "example_pad_footing" in by_key
+    assert by_key["example_pad_footing"]["has_prompt"] is True
+    assert set(by_key["example_pad_footing"]["schema"]["required"]) == {"mark", "length_m", "width_m", "depth_m"}
 
 
 def test_box_then_typed_depth_end_to_end(client, project_with_pages):

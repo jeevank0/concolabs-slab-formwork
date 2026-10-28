@@ -1,27 +1,162 @@
 # Answers
 
-Fill this in as you work. Short notes are fine.
-
 ## Element
 
-Which element you built and where the code is.
+- **Element Key:** `slab_formwork`
+- **Display Name:** `Slab formwork`
+- **Section:** `In-situ concrete formwork` (NRM 2 Work section 11)
+- **Source Code Locations:**
+  - Element implementation: `backend/app/modules/takeoff/elements/slab_formwork.py`
+  - Element registration: `backend/app/modules/takeoff/elements/__init__.py`
+  - Agent prompt: `agent-runtime/prompts/slab_formwork.md`
+  - Unit and integration tests: `backend/tests/test_slab_formwork.py`
+
+### Scope Supported
+The element implements full quantity takeoff for suspended and ground slabs in accordance with NRM 2 (2nd edition, Work section 11) and the project's `Formwork_Measurement_Brief.pdf`:
+1. **Slab Soffit Formwork (NRM 2 Item 16 / 18):**
+   - Contact area measured net in square metres (`m2`).
+   - Categorised by slab thickness: `up to 300 mm thick`, `300 to 450 mm thick`, or `over 450 mm thick`.
+   - Categorised by propping height: `propping up to 3 m`, `propping over 3 m to 4.5 m`, and in 1.5 m stages thereafter.
+   - Sloping soffits (ramps/slopes) classified under Item 18. True surface area is geometrically converted from plan dimensions via $\text{Plan Area} / \cos(\theta)$, or entered directly as an actual surface area override via `gross_area_m2` (avoiding double-correction).
+2. **Outer Slab Edges (NRM 2 Item 15):**
+   - Formed vertical edges of horizontal work:
+     - Up to 500 mm high: measured in linear metres (`m`), stating height in mm.
+     - Over 500 mm high: measured in contact area (`m2`).
+   - Replaced by edge beams or concrete walls where present (no duplicate formwork).
+3. **Opening Edges (NRM 2 Item 15):**
+   - Perimeter of all openings and service voids measured as edge formwork (in `m` for height <= 500 mm, or `m2` for height > 500 mm).
+4. **Steps and Drops (NRM 2 Items 29/30 & 16):**
+   - Vertical steps in top or soffit measured in `m` (height <= 500 mm) or `m2` (> 500 mm).
+   - Thickened/dropped slab zones measured as separate soffit items with appropriate thickness and propping bands.
+   - Drop panel area is automatically deducted from base slab soffit to prevent double-counting across different thickness bands.
+5. **Sloping Top Surfaces (NRM 2 Item 28):**
+   - Open top surface for flat/shallow slabs <= 15° (no formwork).
+   - Sloping top formwork measured in `m2` only for slopes steeper than 15°, calculated on the true sloping surface area.
+
+---
 
 ## Assumptions
 
-Anything you assumed because the drawings or the brief did not say.
+1. **Small-Opening Deduction Threshold (NRM 2 Item 13 note 6):**
+   - In accordance with NRM 2 item 13 note 6 and Part 7 of the brief, voids of 5 m² or less are **not** deducted from the slab soffit area.
+   - However, formwork to opening perimeters is always measured under Item 15 as an edge.
+   - Voids exceeding 5 m² are deducted from the soffit **only** when individual qualifying openings exceed 5 m².
+   - When multiple openings total > 5 m² but individual breakdown is unspecified, the software does not make an arbitrary deduction; it leaves the soffit undeducted and emits an `opening_deduction_ambiguity` warning requesting QS clarification.
+   - *Ambiguity flagged for QS confirmation:* NRM 2 general rules require openings or wants at the boundary of a measured area to be deducted irrespective of size. If an opening sits along the slab boundary rather than internally, QS confirmation is required on whether it should be deducted as a boundary want.
+2. **Edge Beams and Wall Interfaces:**
+   - Where an edge beam is cast monolithically with the slab at the perimeter, the slab edge is replaced by the edge-beam outer face (measured under beam formwork at full depth). No separate slab edge formwork is measured.
+   - Where a slab edge meets an existing or monolithic concrete core wall or column, the interface is concrete-to-concrete (no formwork).
+   - Perimeter consistency validation ensures that the sum of edge beams, walls, and exposed edges cannot exceed the total slab perimeter.
+3. **Beam and Column Soffit Intersections:**
+   - Beams carry their own formwork (sides and soffits under NRM 2 items 19/20). Slab soffits are measured net of beam footprints (width × clear span).
+   - Column footprints passing through or supporting the slab soffit are deducted from the slab soffit.
+4. **Propping Height:**
+   - When not explicitly specified on the drawing, propping height defaults to clear floor height below soffit (floor-to-floor height less slab thickness, typically <= 3.0 m).
+5. **Sloping Slab Convention:**
+   - When `gross_area_m2` is provided, it is treated as the true actual surface area (no cosine adjustment).
+   - When `length_m` and `width_m` are provided with `slope_degrees > 0`, they are treated as orthogonal plan dimensions, and the surface area is derived as $(\text{length\_m} \times \text{width\_m}) / \cos(\theta)$.
+6. **Drops and Thickenings:**
+   - To prevent double counting across different thickness bands, `drop_area_m2` is deducted from the base slab soffit by default (`deduct_drop_from_base_soffit = True`) and quantified as its own drop soffit item. The vertical drop perimeter is quantified as a step (Item 29/30).
 
-## How I measured
+---
 
-The measurement rules you followed, and how they map to your quantify and check code.
+## How I Measured
 
-## What I changed in the base
+### Measurement Rules & Pipeline Mapping
+The quantity calculations follow a strict deterministic sequence in `quantify()`:
+1. **Gross Slab Surface Area:**
+   - If `gross_area_m2` is provided:
+     $$\text{Gross Area} = \text{gross\_area\_m2} \times \text{count}$$
+   - If plan dimensions are provided:
+     $$\text{Plan Area} = \text{length\_m} \times \text{width\_m}$$
+     $$\text{Gross Area} = \begin{cases}
+       \frac{\text{Plan Area}}{\cos(\text{slope\_degrees})} \times \text{count} & \text{if } \text{slope\_degrees} > 0 \\
+       \text{Plan Area} \times \text{count} & \text{if } \text{slope\_degrees} = 0
+     \end{cases}$$
+2. **Deductions from Soffit:**
+   - Beam footprints: $\text{beam\_deduction\_m2} \times \text{count}$
+   - Column footprints: $\text{column\_deduction\_m2} \times \text{count}$
+   - Wall footprints: $\text{wall\_deduction\_m2} \times \text{count}$
+   - Qualifying large voids (> 5 m²): $\text{voids\_over\_5m2\_area\_m2} \times \text{count}$ (or single opening > 5 m²)
+   - Drop panels: $\text{drop\_area\_m2} \times \text{count}$ (if `deduct_drop_from_base_soffit = True`)
+   $$\text{Total Deductions} = \text{Beams} + \text{Columns} + \text{Walls} + \text{Large Voids} + \text{Drop Area}$$
+   - **Excessive Deductions Guard:** If $\text{Total Deductions} \ge \text{Gross Area}$, the observation is flagged with an error (`excessive_deductions`), and `quantify()` emits no BOQ items for that observation, preventing invalid zero-area or partial quantities from reaching the BOQ.
+   $$\text{Net Soffit Area} = \text{Gross Area} - \text{Total Deductions}$$
+3. **Outer Slab Edge Length:**
+   $$\text{Exposed Edge} = \text{exposed\_edge\_length\_m} \text{ if specified else } \max(0, 2 \times (\text{length\_m} + \text{width\_m}) - \text{edge\_beam\_perimeter\_m} - \text{wall\_perimeter\_m})$$
+4. **Edge Height Rule (NRM 2 Item 15):**
+   - If height $\le 0.500\text{ m}$: unit is linear metres (`m`), description states height in mm (e.g. `Edge of slab, 200 high`).
+   - If height $> 0.500\text{ m}$: unit is `m2` ($\text{length} \times \text{height}$), description states `(over 500 high)`.
+5. **Opening Edges:**
+   - Measured along total opening perimeter $\text{opening\_perimeter\_m} \times \text{count}$.
+   - Follows the same $\le 500\text{ mm}$ (`m`) vs $> 500\text{ mm}$ (`m2`) rule.
 
-Changes you made to the UI, backend, agent runtime or contract, and why your task needed them.
+### Numeric Worked Example (Brief Part 7)
+From `Formwork_Measurement_Brief.pdf` Part 7:
+- **Given:**
+  - Slab thickness: 200 mm (0.20 m).
+  - Bay size between columns: 5.00 m × 4.00 m grid. Columns C1: 300 × 300 mm.
+  - Overall outline flush with edge beams: 5.30 m × 4.30 m.
+  - Edge beams B1 (2 nr along 5 m sides): 300 × 600 mm, clear span 4.70 m.
+  - Edge beams B2 (2 nr along 4 m sides): 300 × 600 mm, clear span 3.70 m.
+  - Interior secondary beam B3: 250 × 500 mm, clear span 3.70 m.
+  - Propping height: 3.20 m - 0.20 m = 3.00 m.
+  - Opening: 1.00 m × 1.00 m (1 m²), perimeter 4.00 m.
+- **Quantification Result:**
+  - **Soffit (Item 16):**
+    - Clear area between edge beams = $4.70 \times 3.70 = 17.39\text{ m}^2$.
+    - Less secondary beam B3 footprint = $0.25 \times 3.70 = 0.925\text{ m}^2$.
+    - Opening of 1.00 m² is $\le 5.0\text{ m}^2$, so it is **not** deducted.
+    - Net Soffit Area = $17.39 - 0.925 = 16.465\text{ m}^2$ (rounds to $16.47\text{ m}^2$).
+    - Item: `Slab soffit, up to 300 thick, propping up to 3 m`, Quantity: `16.465 m2`.
+  - **Opening Edge (Item 15):**
+    - Perimeter = $4 \times 1.00 = 4.00\text{ m}$, formed height = 200 mm ($\le 500\text{ mm}$).
+    - Item: `Edge of opening, 200 high`, Quantity: `4.00 m`.
+  - **Outer Slab Edge:**
+    - Replaced by edge-beam outer faces (measured in beam formwork). Separate slab edge = `0 m`.
+  - **Validation & Checks:**
+    - Zero blocking errors.
+    - Information notice issued confirming that 1.0 m² void was not deducted per NRM 2 note 6.
 
-## How I used the agent
+---
 
-What you asked the agent to read, how you wrote the prompt, and where it helped or got things wrong.
+## What I Changed in the Base
 
-## What I would do next
+1. **Added `backend/app/modules/takeoff/elements/slab_formwork.py`:**
+   - Implemented the full element specification (`KEY`, `SECTION`, `SlabFormwork` model, `measure`, `quantify`, `check`).
+2. **Updated `backend/app/modules/takeoff/elements/__init__.py`:**
+   - Imported `slab_formwork` to register the element in the runtime registry.
+3. **Added `agent-runtime/prompts/slab_formwork.md`:**
+   - Comprehensive instructions guiding the AI agent to extract slab marks, dimensions, thicknesses, beam/column footprints, and opening details using PDF vector and text tools.
+4. **Added `backend/tests/test_slab_formwork.py`:**
+   - Comprehensive test suite with 24 test cases covering rectangular slabs, edge height thresholds (m vs m²), opening edges, beam/column footprint deductions, small opening rules (<= 5 m² vs > 5 m²), edge beam replacements, wall interfaces, steps/drops with soffit deduplication, sloping slab surface conversions, propping bands, validation issues, drawing scale conversion, API observation creation, and the exact worked example regression test.
+5. **Adjusted `backend/tests/test_example_pad_footing.py`:**
+   - In `test_listed_in_elements_api`, updated the assertion to verify that `example_pad_footing` is present in the list returned by `/api/elements`, rather than asserting the list contains only `example_pad_footing` (which was written prior to adding additional elements).
+6. **Frontend Integration:**
+   - Verified that the generic frontend components (`useElements()`, `SchemaForm`, `TakeoffPage`, `ReviewPage`, `ItemsTable`) discover `slab_formwork` automatically through `/api/elements` without requiring custom frontend patches.
 
-What you would improve with more time.
+---
+
+## How I Used the Agent
+
+1. **Role Separation:**
+   - The agent is responsible for **observation**, not quantity calculation. It inspects drawing sheets, schedules, and sections to read marks, dimensions, thickness callouts, and beam footprints.
+   - Deterministic backend Python code performs all arithmetic, deduction logic, unit selection (m vs m²), and NRM 2 band classification.
+2. **Deterministic Extraction Guidance:**
+   - The prompt instructs the agent to use `read_vectors` to extract exact CAD layer text and dimensions directly from vector streams rather than estimating numbers visually.
+   - For missing or non-graphical information (e.g. slab thickness noted in General Structural Notes or propping heights derived from architectural levels), the agent uses `crop` to read other drawing areas.
+3. **Handling Ambiguities:**
+   - When an interface cannot be confirmed (e.g. whether a masonry wall is cast monolithically or acts as formwork), the agent is instructed to submit the observed facts, populate the `notes` field, and flag the ambiguity for QS review.
+
+---
+
+## What I Would Do Next
+
+1. **Automated Vector Polygon Tracing:**
+   - Integrate vector path tracing from `read_vectors` to automatically extract closed polygonal slab boundaries and inner opening polygons on CAD layers (e.g. `S-SLAB`, `S-OPENINGS`), eliminating manual rectangle approximations for complex floor plans.
+2. **Automatic Beam-Slab Intersect Detection:**
+   - When beam elements and slab elements are both measured on the same frame, automatically calculate geometric intersections between beam vector lines and slab outlines to deduct beam footprints without manual entry.
+3. **Interactive Step and Drop Visualizer:**
+   - Extend the frontend viewer to display colored overlays for slab thickenings, steps, and opening edges directly on the drawing canvas.
+4. **Multi-Storey Repetition Schedules:**
+   - Support typical floor storey multipliers where identical slab geometries span across multiple levels (e.g. Levels 2 to 10).
