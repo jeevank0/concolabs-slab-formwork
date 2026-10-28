@@ -1,0 +1,41 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-size: 14px;
+  }
+  body {
+    @apply bg-zinc-100 text-zinc-900 antialiased;
+    font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  code,
+  .mono {
+    font-family: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+}
+
+@layer components {
+  .input {
+    @apply h-8 w-full rounded border border-zinc-300 bg-white px-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-blue-600 focus:outline-none focus:ring-1 focus:ring-blue-600 disabled:bg-zinc-50 disabled:text-zinc-400;
+  }
+  select.input {
+    @apply pr-7;
+  }
+  .table {
+    @apply w-full border-collapse text-sm;
+  }
+  .table th {
+    @apply h-8 border-b border-zinc-200 bg-zinc-50 px-3 text-left text-xs font-medium text-zinc-500;
+  }
+  .table td {
+    @apply h-9 border-b border-zinc-100 px-3 align-middle;
+  }
+  .table tbody tr:last-child td {
+    @apply border-b-0;
+  }
+  .num {
+    @apply text-right tabular-nums;
+  }
+}
