@@ -11,6 +11,8 @@ from app.modules.takeoff.elements.slab_formwork import (
     SECTION,
     SlabFormwork,
     check,
+    check_ambiguous_opening_notes,
+    extract_opening_dims_from_notes,
     measure,
     propping_band,
     quantify,
@@ -823,3 +825,714 @@ def test_drop_panel_missing_step_warning():
     )
     issues = check([slab], quantify([slab], FRAME), FRAME)
     assert any(i.code == "drop_step_missing" and i.severity == "warning" for i in issues)
+
+
+# 27. REGRESSION TEST: Opening geometry derived from length and width (800 x 600 mm)
+def test_opening_geometry_derived_from_dimensions():
+    # 800 x 600 mm opening: area = 0.8 * 0.6 = 0.48 m2, perim = 2 * (0.8 + 0.6) = 2.8 m
+    slab = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        opening_count=1,
+        opening_length_m=0.8,
+        opening_width_m=0.6,
+    )
+    assert slab.data.opening_area_m2 == pytest.approx(0.48, abs=0.001)
+    assert slab.data.opening_perimeter_m == pytest.approx(2.8, abs=0.001)
+    assert slab.data.voids_under_5m2_area_m2 == pytest.approx(0.48, abs=0.001)
+    assert slab.data.voids_over_5m2_area_m2 == 0.0
+
+    items = quantify([slab], FRAME)
+    soffit_item = next(it for it in items if it.item_code == "16")
+    opening_edge_item = next(it for it in items if it.id.endswith(":opening_edge"))
+
+    # Small void <= 5 m2 is NOT deducted from soffit
+    assert soffit_item.quantity == 18.0
+    assert opening_edge_item.quantity == 2.8
+    assert opening_edge_item.unit == "m"
+    assert opening_edge_item.description == "Edge of opening, 150 high"
+
+
+# 28. REGRESSION TEST: Opening geometry safely extracted from notes
+def test_opening_geometry_derived_from_notes():
+    # As observed in real drawing test where model stored dimension in notes
+    slab = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        opening_count=1,
+        opening_area_m2=0.0,
+        opening_perimeter_m=0.0,
+        notes=(
+            "Upper-right panel, grids B-C / B3-2. "
+            "One opening labelled OPENING 800 x 600 (dimensions retained in note)"
+        ),
+    )
+    assert slab.data.opening_length_m == 0.8
+    assert slab.data.opening_width_m == 0.6
+    assert slab.data.opening_area_m2 == pytest.approx(0.48, abs=0.001)
+    assert slab.data.opening_perimeter_m == pytest.approx(2.8, abs=0.001)
+
+    items = quantify([slab], FRAME)
+    opening_edge_item = next(it for it in items if it.id.endswith(":opening_edge"))
+    assert opening_edge_item.quantity == 2.8
+    assert opening_edge_item.unit == "m"
+
+
+# 29. REGRESSION TEST: Opening count > 0 with missing dimensions flagged appropriately
+def test_opening_count_with_missing_dimensions_flagged():
+    slab = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        opening_count=1,
+        opening_length_m=None,
+        opening_width_m=None,
+        opening_area_m2=0.0,
+        opening_perimeter_m=0.0,
+        notes="Opening present near column, size not given",
+    )
+    issues = check([slab], quantify([slab], FRAME), FRAME)
+    assert any(i.code == "opening_dimensions_missing" and i.severity == "warning" for i in issues)
+
+
+# 30. REGRESSION TEST: Large opening > 5 m2 deducted from soffit without double counting
+def test_large_opening_deduction_and_edge():
+    # 3.0 m x 2.0 m void = 6.0 m2 (> 5.0 m2), perimeter = 10.0 m
+    slab = obs(
+        mark="S1",
+        length_m=10.0,
+        width_m=6.0,
+        thickness_m=0.20,
+        opening_count=1,
+        opening_length_m=3.0,
+        opening_width_m=2.0,
+    )
+    assert slab.data.opening_area_m2 == 6.0
+    assert slab.data.opening_perimeter_m == 10.0
+    assert slab.data.voids_over_5m2_area_m2 == 6.0
+
+    items = quantify([slab], FRAME)
+    soffit_item = next(it for it in items if it.item_code == "16")
+    opening_edge_item = next(it for it in items if it.id.endswith(":opening_edge"))
+
+    # Net soffit = 60.0 - 6.0 = 54.0 m2
+    assert soffit_item.quantity == 54.0
+    assert opening_edge_item.quantity == 10.0
+    assert opening_edge_item.unit == "m"
+
+
+# 31. REGRESSION TEST: Multiple distinct slab panels sharing mark S1 not flagged as duplicates
+def test_distinct_panels_sharing_mark_not_flagged_as_duplicates():
+    p1 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="Upper-left panel, grids A-B / B3-2")
+    p2 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="Upper-right panel, grids B-C / B3-2")
+    p3 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="Lower-left panel, grids A-B / 1-B3")
+    p4 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="Lower-right panel, grids B-C / 1-B3")
+
+    observed = [p1, p2, p3, p4]
+    items = quantify(observed, FRAME)
+    issues = check(observed, items, FRAME)
+
+    # NONE of these 4 panels should be flagged as duplicate_mark
+    assert not any(i.code == "duplicate_mark" for i in issues)
+
+
+# 32. REGRESSION TEST: Genuine duplicate observations detected
+def test_genuine_duplicates_detected():
+    # Exactly identical observations without distinguishing notes or geometry
+    dup1 = obs(mark="S1", length_m=6.0, width_m=3.0, thickness_m=0.15, notes="")
+    dup2 = obs(mark="S1", length_m=6.0, width_m=3.0, thickness_m=0.15, notes="")
+
+    observed = [dup1, dup2]
+    issues = check(observed, quantify(observed, FRAME), FRAME)
+    dup_issue = next((i for i in issues if i.code == "duplicate_mark"), None)
+    assert dup_issue is not None
+    assert dup_issue.severity == "warning"
+    assert set(dup_issue.observation_ids) == {dup1.record.id, dup2.record.id}
+
+
+# 33. REGRESSION TEST: Overlapping bounding boxes detected as genuine duplicates
+def test_overlapping_bboxes_detected_as_duplicates():
+    box_a = Geometry(page_id="p1", bbox=(100.0, 100.0, 300.0, 200.0))
+    box_b = Geometry(page_id="p1", bbox=(105.0, 102.0, 305.0, 202.0))  # High overlap > 0.8 IoU
+
+    obs_a = obs(mark="S1", length_m=6.0, width_m=3.0)
+    obs_b = obs(mark="S1", length_m=6.0, width_m=3.0)
+    object.__setattr__(obs_a.record, "geometry", box_a)
+    object.__setattr__(obs_b.record, "geometry", box_b)
+
+    issues = check([obs_a, obs_b], quantify([obs_a, obs_b], FRAME), FRAME)
+    assert any(i.code == "duplicate_mark" for i in issues)
+
+
+# 34. REGRESSION TEST: Disjoint bounding boxes sharing a mark are not duplicates
+def test_disjoint_bboxes_not_flagged_as_duplicates():
+    box_1 = Geometry(page_id="p1", bbox=(100.0, 100.0, 300.0, 200.0))
+    box_2 = Geometry(page_id="p1", bbox=(400.0, 100.0, 600.0, 200.0))  # Disjoint bay
+
+    obs_1 = obs(mark="S1", length_m=6.0, width_m=3.0)
+    obs_2 = obs(mark="S1", length_m=6.0, width_m=3.0)
+    object.__setattr__(obs_1.record, "geometry", box_1)
+    object.__setattr__(obs_2.record, "geometry", box_2)
+
+    issues = check([obs_1, obs_2], quantify([obs_1, obs_2], FRAME), FRAME)
+    assert not any(i.code == "duplicate_mark" for i in issues)
+
+
+# 35. REGRESSION TEST: Internal shared boundaries not counted as outer slab edges
+def test_internal_shared_boundaries_not_counted_as_outer_edges():
+    # A panel bounded by 9m of edge beams and 9m of shared internal panel boundaries
+    panel = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        edge_beam_perimeter_m=9.0,      # 6m along Grid 2, 3m along Grid A
+        internal_edge_perimeter_m=9.0,  # 6m along B3, 3m along B1
+    )
+    items = quantify([panel], FRAME)
+    # Nominal perim = 18.0 m. Deductions = 9.0 + 9.0 = 18.0 m. Exposed edge = 0.0 m.
+    assert not any(it.id.endswith(":edge") for it in items)
+
+    # If exposed_edge_length_m is explicitly set to 0.0:
+    panel_internal = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        exposed_edge_length_m=0.0,
+    )
+    items_internal = quantify([panel_internal], FRAME)
+    assert not any(it.id.endswith(":edge") for it in items_internal)
+
+
+# 36. REGRESSION TEST: Real drawing test case full workflow
+def test_real_drawing_four_panel_takeoff():
+    # 4 panels S1 of 6.0 x 3.0 m, 150 mm thick, propping 3.35 m
+    # Upper-right panel has opening 800 x 600 mm in notes
+    p_ul = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.35,
+        edge_beam_perimeter_m=9.0,
+        internal_edge_perimeter_m=9.0,
+        notes="Upper-left panel, grids A-B / B3-2. TOS +3.500",
+    )
+    p_ur = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.35,
+        edge_beam_perimeter_m=9.0,
+        internal_edge_perimeter_m=9.0,
+        opening_count=1,
+        notes="Upper-right panel, grids B-C / B3-2. TOS +3.500. One opening labelled OPENING 800 x 600",
+    )
+    p_ll = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.35,
+        edge_beam_perimeter_m=9.0,
+        internal_edge_perimeter_m=9.0,
+        notes="Lower-left panel, grids A-B / 1-B3. TOS +3.500",
+    )
+    p_lr = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.35,
+        edge_beam_perimeter_m=9.0,
+        internal_edge_perimeter_m=9.0,
+        notes="Lower-right panel, grids B-C / 1-B3. TOS +3.500",
+    )
+
+    observed = [p_ul, p_ur, p_ll, p_lr]
+    items = quantify(observed, FRAME)
+    issues = check(observed, items, FRAME)
+
+    # 1. Zero duplicate mark warnings
+    assert not any(i.code == "duplicate_mark" for i in issues)
+    # 2. Zero missing perimeter warnings
+    assert not any(i.code == "opening_perimeter_missing" for i in issues)
+    # 3. Opening edge item generated for 2.8 m
+    opening_item = next(it for it in items if it.id.endswith(":opening_edge"))
+    assert opening_item.quantity == 2.8
+    assert opening_item.unit == "m"
+    assert opening_item.description == "Edge of opening, 150 high"
+    # 4. Zero slab edge items (because all edges are edge beams or internal shared boundaries)
+    assert not any(it.id.endswith(":edge") for it in items)
+    # 5. Soffit total: 4 x 18.0 = 72.0 m2 (test encodes zero beam deductions)
+    soffit_total = sum(it.quantity for it in items if it.item_code == "16")
+    assert soffit_total == 72.0
+
+
+# 37. REGRESSION TEST: Opening notes explicit units (mm, m, mixed)
+def test_opening_notes_explicit_units():
+    # Explicit mm
+    assert extract_opening_dims_from_notes("Opening 800 x 600 mm") == (0.8, 0.6)
+    assert extract_opening_dims_from_notes("Opening 800mm x 600mm") == (0.8, 0.6)
+    assert extract_opening_dims_from_notes("Opening 800 mm x 600 mm") == (0.8, 0.6)
+    assert extract_opening_dims_from_notes("Void 1000 x 1000 mm") == (1.0, 1.0)
+
+    # Explicit m
+    assert extract_opening_dims_from_notes("Opening 1.2 x 0.9 m") == (1.2, 0.9)
+    assert extract_opening_dims_from_notes("Opening 0.8m x 0.6m") == (0.8, 0.6)
+    assert extract_opening_dims_from_notes("Opening 0.8 m x 0.6 m") == (0.8, 0.6)
+    assert extract_opening_dims_from_notes("Opening 1m x 1m") == (1.0, 1.0)
+
+    # Mixed explicit units
+    assert extract_opening_dims_from_notes("Opening 800mm x 0.6m") == (0.8, 0.6)
+
+
+# 38. REGRESSION TEST: Opening notes unitless structural drawing conventions
+def test_opening_notes_unitless_conventions():
+    # Large dimensions >= 50 inferred as mm
+    assert extract_opening_dims_from_notes("OPENING 800 x 600") == (0.8, 0.6)
+    assert extract_opening_dims_from_notes("Void 1000 x 1000") == (1.0, 1.0)
+    assert extract_opening_dims_from_notes("penetration 1200 x 900") == (1.2, 0.9)
+    assert extract_opening_dims_from_notes("opening 150 x 150") == (0.15, 0.15)
+
+    # Decimal metres < 10.0
+    assert extract_opening_dims_from_notes("Opening 0.8 x 0.6") == (0.8, 0.6)
+    assert extract_opening_dims_from_notes("Void 1.5 x 2.0") == (2.0, 1.5)
+    assert extract_opening_dims_from_notes("Opening 2.5 x 1.0") == (2.5, 1.0)
+
+
+# 39. REGRESSION TEST: Ambiguous opening notes return None and raise validation warning
+def test_opening_notes_ambiguous_returns_none_and_warns():
+    # Small integers without units or decimals are ambiguous
+    assert extract_opening_dims_from_notes("Opening 1 x 1") is None
+    assert extract_opening_dims_from_notes("Opening 2 x 3") is None
+    assert extract_opening_dims_from_notes("Void 4 x 2") is None
+
+    # Intermediate numbers 10-50 without units
+    assert extract_opening_dims_from_notes("Opening 15 x 20") is None
+
+    # Mixed magnitude without units
+    assert extract_opening_dims_from_notes("Opening 800 x 2") is None
+
+    # check_ambiguous_opening_notes detects ambiguous callouts
+    assert check_ambiguous_opening_notes("Opening 2 x 3 near grid line B") is not None
+    assert check_ambiguous_opening_notes("Opening 800 x 600 mm") is None
+    assert check_ambiguous_opening_notes("Beam 400 x 600 near opening") is None
+
+    # check() raises opening_dimensions_ambiguous warning
+    slab = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        notes="Opening 2 x 3 near grid line B",
+    )
+    issues = check([slab], quantify([slab], FRAME), FRAME)
+    assert any(i.code == "opening_dimensions_ambiguous" and i.severity == "warning" for i in issues)
+
+
+# 40. REGRESSION TEST: Unrelated notes and negative contexts rejected
+def test_opening_notes_unrelated_and_negated_rejected():
+    # Beam dimension near opening must NOT be parsed as opening
+    assert extract_opening_dims_from_notes("Beam 400 x 600 near opening") is None
+    assert extract_opening_dims_from_notes("Opening on Level 2. Beam 300 x 600") is None
+    assert extract_opening_dims_from_notes("Column 400 x 400 near void") is None
+    assert extract_opening_dims_from_notes("Slab panel 6.0 x 3.0 m with opening at center") is None
+    assert extract_opening_dims_from_notes("Rebar spacing 200 x 200 around opening") is None
+
+    # Negated contexts
+    assert extract_opening_dims_from_notes("No opening in this bay") is None
+    assert extract_opening_dims_from_notes("Bay A-B: without opening; adjacent bay has opening 800 x 600") is None
+    assert extract_opening_dims_from_notes("Opening 800 x 600 deleted in Rev B") is None
+
+    # Zero or negative dimensions
+    assert extract_opening_dims_from_notes("Opening 0 x 0") is None
+    assert extract_opening_dims_from_notes("Opening -500 x 600 mm") is None
+
+
+# 41. REGRESSION TEST: Parser cannot overwrite trustworthy explicit fields
+def test_opening_parser_preserves_explicit_fields():
+    # Explicit dimensions must NOT be overwritten by notes
+    slab = obs(
+        mark="S1",
+        opening_length_m=1.5,
+        opening_width_m=1.0,
+        notes="Opening 800 x 600 mm",
+    )
+    assert slab.data.opening_length_m == 1.5
+    assert slab.data.opening_width_m == 1.0
+    assert slab.data.opening_area_m2 == 1.5
+    assert slab.data.opening_perimeter_m == 5.0
+
+    # Explicit opening area must NOT be overwritten by notes
+    slab_area = obs(
+        mark="S1",
+        opening_area_m2=2.5,
+        opening_perimeter_m=6.5,
+        notes="Opening 800 x 600 mm",
+    )
+    assert slab_area.data.opening_area_m2 == 2.5
+    assert slab_area.data.opening_perimeter_m == 6.5
+    assert slab_area.data.opening_length_m is None
+
+
+# 42. REGRESSION TEST: Truly exposed exterior edge calculation
+def test_truly_exposed_exterior_edge():
+    # Standalone slab with no beams or walls: full perimeter is exposed edge
+    slab = obs(length_m=6.0, width_m=4.0, thickness_m=0.20)
+    items = quantify([slab], FRAME)
+    edge_item = next(it for it in items if it.id.endswith(":edge"))
+    assert edge_item.quantity == 20.0
+    assert edge_item.unit == "m"
+    assert edge_item.description == "Edge of slab, 200 high"
+
+    # With explicit exposed_edge_length_m
+    slab_explicit = obs(length_m=6.0, width_m=4.0, thickness_m=0.20, exposed_edge_length_m=12.0)
+    items_exp = quantify([slab_explicit], FRAME)
+    edge_item_exp = next(it for it in items_exp if it.id.endswith(":edge"))
+    assert edge_item_exp.quantity == 12.0
+
+
+# 43. REGRESSION TEST: Beam-bounded and wall-bounded edges replace slab edge
+def test_beam_and_wall_bounded_edges():
+    # All edges bounded by edge beams (nominal 20.0 m): 0 m slab edge
+    slab_beam = obs(length_m=6.0, width_m=4.0, edge_beam_perimeter_m=20.0)
+    items_beam = quantify([slab_beam], FRAME)
+    assert not any(it.id.endswith(":edge") for it in items_beam)
+
+    # All edges bounded by core concrete walls (nominal 20.0 m): 0 m slab edge
+    slab_wall = obs(length_m=6.0, width_m=4.0, wall_perimeter_m=20.0)
+    items_wall = quantify([slab_wall], FRAME)
+    assert not any(it.id.endswith(":edge") for it in items_wall)
+
+
+# 44. REGRESSION TEST: Mixed boundaries correctly quantified without double subtraction
+def test_mixed_boundaries_edge_quantification():
+    # 8.0 x 6.0 m slab (perimeter 28.0 m):
+    # 8m edge beam, 6m concrete wall, 8m internal shared edge, 6m truly exposed exterior edge
+    slab = obs(
+        length_m=8.0,
+        width_m=6.0,
+        thickness_m=0.20,
+        edge_beam_perimeter_m=8.0,
+        wall_perimeter_m=6.0,
+        internal_edge_perimeter_m=8.0,
+    )
+    items = quantify([slab], FRAME)
+    # Remaining perimeter = 28.0 - (8.0 + 6.0 + 8.0) = 6.0 m
+    edge_item = next(it for it in items if it.id.endswith(":edge"))
+    assert edge_item.quantity == 6.0
+    assert edge_item.unit == "m"
+
+    # If exposed_edge_length_m is explicitly specified, it takes precedence without double subtraction
+    slab_explicit = obs(
+        length_m=8.0,
+        width_m=6.0,
+        thickness_m=0.20,
+        exposed_edge_length_m=6.0,
+        edge_beam_perimeter_m=8.0,
+        wall_perimeter_m=6.0,
+        internal_edge_perimeter_m=8.0,
+    )
+    items_exp = quantify([slab_explicit], FRAME)
+    edge_item_exp = next(it for it in items_exp if it.id.endswith(":edge"))
+    assert edge_item_exp.quantity == 6.0
+
+
+# 45. REGRESSION TEST: Adjacent panels with incomplete boundary classification warn without inventing zero geometry
+def test_adjacent_panels_incomplete_boundary_warning():
+    # Multi-panel floor: panel has 9m edge beams, but internal edges are omitted (unclassified 9m)
+    p1 = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        edge_beam_perimeter_m=9.0,
+        internal_edge_perimeter_m=0.0,
+        notes="Bay 1",
+    )
+    p2 = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        edge_beam_perimeter_m=9.0,
+        internal_edge_perimeter_m=0.0,
+        notes="Bay 2",
+    )
+    observed = [p1, p2]
+    items = quantify(observed, FRAME)
+    issues = check(observed, items, FRAME)
+
+    # Edge formwork is measured (not zeroed out)
+    edge_items = [it for it in items if it.id.endswith(":edge")]
+    assert len(edge_items) == 2
+    assert edge_items[0].quantity == 9.0
+
+    # Actionable warning raised to notify QS of incomplete boundary classification
+    assert any(i.code == "panel_edge_unverified" and i.severity == "warning" for i in issues)
+
+
+# 46. REGRESSION TEST: Partial-overlap bounding boxes (IoU < 0.5) detected as duplicates
+def test_partial_overlap_bboxes_detected_as_duplicates():
+    # Two boxes on same page with IoU ~ 0.43 (shifted bounding boxes around the same bay)
+    box_a = Geometry(page_id="p1", bbox=(100.0, 100.0, 300.0, 200.0))  # area 20000
+    box_c = Geometry(page_id="p1", bbox=(180.0, 100.0, 380.0, 200.0))  # inter=12000, union=28000 -> IoU=0.428 < 0.5
+
+    obs_a = obs(mark="S1", length_m=6.0, width_m=3.0)
+    obs_c = obs(mark="S1", length_m=6.0, width_m=3.0)
+    object.__setattr__(obs_a.record, "geometry", box_a)
+    object.__setattr__(obs_c.record, "geometry", box_c)
+
+    issues = check([obs_a, obs_c], quantify([obs_a, obs_c], FRAME), FRAME)
+    assert any(i.code == "duplicate_mark" and i.severity == "warning" for i in issues)
+
+
+# 47. REGRESSION TEST: Separate bays sharing a mark with distinguishing notes not flagged
+def test_separate_bays_sharing_mark_not_flagged():
+    bay1 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="Bay A-B")
+    bay2 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="Bay B-C")
+
+    observed = [bay1, bay2]
+    issues = check(observed, quantify(observed, FRAME), FRAME)
+    assert not any(i.code == "duplicate_mark" for i in issues)
+
+
+# 48. REGRESSION TEST: Same-size distinct panels with missing notes produce conservative warning
+def test_same_size_panels_missing_notes_conservative_warning():
+    # Same mark, same storey, identical dimensions, no geometry, empty notes
+    p1 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="")
+    p2 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="")
+
+    observed = [p1, p2]
+    issues = check(observed, quantify(observed, FRAME), FRAME)
+    # Conservative warning alerts QS to check for double counting
+    assert any(i.code == "duplicate_mark" and i.severity == "warning" for i in issues)
+
+
+# 49. REGRESSION TEST: Internal boundary arithmetic in 2x2 grid of four 6m x 3m panels
+def test_four_panel_grid_internal_boundary_arithmetic():
+    # 4 panels arranged in a 2x2 grid:
+    # Overall floor is (6 + 6) x (3 + 3) = 12.0 m x 6.0 m.
+    # Overall exterior floor perimeter = 2 * (12.0 + 6.0) = 36.0 m.
+    # Individual panel nominal perimeter = 2 * (6.0 + 3.0) = 18.0 m each.
+    # Sum of individual panel perimeters = 4 * 18.0 = 72.0 m.
+    # Physical shared boundary lines on drawing:
+    # - 1 horizontal seam of length 12.0 m
+    # - 1 vertical seam of length 6.0 m
+    # Total unique physical seam length = 18.0 m.
+    # Each panel borders 1 horizontal seam (6.0 m) and 1 vertical seam (3.0 m) = 9.0 m internal boundary.
+    # Total internal boundary deductions across 4 panels = 4 * 9.0 = 36.0 m (2x the 18.0 m physical seam length).
+    # Combined perimeter (72.0 m) - total internal deductions (36.0 m) = 36.0 m exterior perimeter.
+    p1 = obs(mark="S1", length_m=6.0, width_m=3.0, internal_edge_perimeter_m=9.0, notes="Bay A-B / 1-2 (upper-left)")
+    p2 = obs(mark="S1", length_m=6.0, width_m=3.0, internal_edge_perimeter_m=9.0, notes="Bay B-C / 1-2 (upper-right)")
+    p3 = obs(mark="S1", length_m=6.0, width_m=3.0, internal_edge_perimeter_m=9.0, notes="Bay A-B / 2-3 (lower-left)")
+    p4 = obs(mark="S1", length_m=6.0, width_m=3.0, internal_edge_perimeter_m=9.0, notes="Bay B-C / 2-3 (lower-right)")
+
+    panels = [p1, p2, p3, p4]
+    items = quantify(panels, FRAME)
+    edge_items = [it for it in items if it.id.endswith(":edge")]
+
+    # Combined individual panel perimeters: 4 x 18.0 m = 72.0 m
+    nominal_total_perim = sum(2.0 * (p.data.length_m + p.data.width_m) for p in panels)
+    assert nominal_total_perim == 72.0
+
+    # Total internal deductions across 4 panels = 36.0 m (2x physical seam of 18.0 m)
+    total_internal_ded = sum(p.data.internal_edge_perimeter_m for p in panels)
+    assert total_internal_ded == 36.0
+
+    # Derived exterior edge perimeter across 4 panels: exactly 36.0 m (matching 12x6m floor outline)
+    derived_exterior_perim = sum(it.quantity for it in edge_items)
+    assert derived_exterior_perim == 36.0
+    for it in edge_items:
+        assert it.quantity == 9.0  # 18.0 m nominal - 9.0 m internal = 9.0 m exterior per panel
+
+
+# 50. REGRESSION TEST: Boundary deductions cannot overlap or be subtracted twice
+def test_boundary_deductions_no_overlap_or_double_subtraction():
+    # 6.0 x 3.0 m panel: 18.0 m nominal perimeter.
+    # 9.0 m internal edge + 9.0 m edge beam = 18.0 m total deductions.
+    # Derived exposed edge = 18.0 - (9.0 + 9.0) = 0.0 m (no edge item).
+    panel_full = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        internal_edge_perimeter_m=9.0,
+        edge_beam_perimeter_m=9.0,
+    )
+    items_full = quantify([panel_full], FRAME)
+    assert not any(it.id.endswith(":edge") for it in items_full)
+    issues_full = check([panel_full], items_full, FRAME)
+    assert not any(i.severity == "error" for i in issues_full)
+
+    # If deductions exceed nominal perimeter (e.g. overlapping definitions 9.0 + 9.0 + 1.0 = 19.0 > 18.0):
+    # check() flags perimeter_deduction_exceeded as an error
+    panel_over = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        internal_edge_perimeter_m=9.0,
+        edge_beam_perimeter_m=9.0,
+        wall_perimeter_m=1.0,
+    )
+    issues_over = check([panel_over], quantify([panel_over], FRAME), FRAME)
+    assert any(i.code == "perimeter_deduction_exceeded" and i.severity == "error" for i in issues_over)
+
+    # If explicit exposed_edge_length_m is specified, it is used directly and not subtracted twice:
+    panel_explicit = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        exposed_edge_length_m=9.0,
+        internal_edge_perimeter_m=9.0,
+    )
+    items_exp = quantify([panel_explicit], FRAME)
+    edge_exp = next(it for it in items_exp if it.id.endswith(":edge"))
+    assert edge_exp.quantity == 9.0
+    assert "Exposed perimeter 9.000 m" in edge_exp.basis
+
+    # If explicit exposed edge + deductions exceed nominal perimeter (9.0 + 9.0 + 1.0 = 19.0 > 18.0):
+    # check() flags perimeter_breakdown_exceeded as an error
+    panel_breakdown_over = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        exposed_edge_length_m=9.0,
+        internal_edge_perimeter_m=9.0,
+        edge_beam_perimeter_m=1.0,
+    )
+    issues_breakdown = check([panel_breakdown_over], quantify([panel_breakdown_over], FRAME), FRAME)
+    assert any(i.code == "perimeter_breakdown_exceeded" and i.severity == "error" for i in issues_breakdown)
+
+
+# 51. REGRESSION TEST: Unverified edge quantities explicitly marked; warnings allow confirm while errors block confirm
+def test_unverified_edge_basis_and_confirm_blocking(client, project_with_pages):
+    project_id, pages = project_with_pages
+    page_id = pages[0]["id"]
+    client.put(f"/api/pages/{page_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Ground", "level_m": 0.0}])
+    client.post(f"/api/projects/{project_id}/frame/freeze")
+
+    # 1. Panel with unclassified boundaries: description and basis clearly preserve unverified status
+    p_unverified = obs(
+        mark="S1",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        notes="Bay 1",
+    )
+    items = quantify([p_unverified], FRAME)
+    edge_item = next(it for it in items if it.id.endswith(":edge"))
+    assert edge_item.description == "Edge of slab, 150 high (unverified boundaries)"
+    assert "Unverified edge: nominal perimeter 18.000 m (subject to boundary classification)" in edge_item.basis
+
+    issues = check([p_unverified], items, FRAME)
+    assert any(i.code == "panel_edge_unverified" and i.severity == "warning" for i in issues)
+
+    # Verified behavior: panel_edge_unverified is a warning and allows confirmation (200),
+    # while the BOQ line clearly preserves "(unverified boundaries)"
+    resp_warn = client.post(
+        f"/api/projects/{project_id}/elements/{KEY}/observations",
+        json={
+            "storey": "Ground",
+            "values": {
+                "mark": "S1",
+                "length_m": 6.0,
+                "width_m": 3.0,
+                "thickness_m": 0.15,
+                "notes": "Bay 1",
+            },
+        },
+    )
+    assert resp_warn.status_code == 200
+    confirm_warn = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_warn.status_code == 200
+    assert confirm_warn.json()["status"] == "confirmed"
+
+    # BOQ preserves unverified status on the BOQ line description:
+    boq_resp = client.get(f"/api/projects/{project_id}/boq")
+    assert boq_resp.status_code == 200
+    boq_lines = boq_resp.json()
+    edge_boq_line = next(line for line in boq_lines if line["item_code"] == "15")
+    assert edge_boq_line["description"] == "Edge of slab, 150 high (unverified boundaries)"
+
+    # 2. Conflicting/unsupported edge breakdown (exceeding perimeter) is an ERROR and blocks confirmation with HTTP 409
+    resp_over = client.post(
+        f"/api/projects/{project_id}/elements/{KEY}/observations",
+        json={
+            "storey": "Ground",
+            "values": {
+                "mark": "S_BAD",
+                "length_m": 6.0,
+                "width_m": 3.0,
+                "thickness_m": 0.20,
+                "exposed_edge_length_m": 12.0,
+                "internal_edge_perimeter_m": 9.0,  # 12.0 + 9.0 = 21.0 > 18.0 nominal perimeter!
+            },
+        },
+    )
+    assert resp_over.status_code == 200
+
+    confirm_resp = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_resp.status_code == 409
+    assert confirm_resp.json()["detail"] == "Fix errors before confirming"
+
+
+# 52. REGRESSION TEST: Gross versus net soffit behavior with and without beam deductions
+def test_gross_versus_net_soffit_beam_deductions():
+    # Four 6.0 x 3.0 m bays without beam deductions:
+    # Gross area is 72.0 m2, representing grid bay area (not verified net contact soffit)
+    four_bays_gross = obs(mark="S1", length_m=6.0, width_m=3.0, count=4, beam_deduction_m2=0.0)
+    items_gross = quantify([four_bays_gross], FRAME)
+    soffit_gross = next(it for it in items_gross if it.item_code == "16")
+    assert soffit_gross.quantity == 72.0
+    # Basis documents count x single gross without pretending beam deductions were verified
+    assert soffit_gross.basis == "4 x (18.000 - 0.000)"
+
+    # With provisional beam deductions (e.g. 2.775 m2 beam footprint per bay, totaling 11.10 m2):
+    four_bays_net = obs(mark="S1", length_m=6.0, width_m=3.0, count=4, beam_deduction_m2=2.775)
+    items_net = quantify([four_bays_net], FRAME)
+    soffit_net = next(it for it in items_net if it.item_code == "16")
+    assert soffit_net.quantity == 60.9  # 72.0 - 11.1 = 60.9 m2 provisional net contact soffit
+    assert soffit_net.basis == "4 x (18.000 - 2.775)"
+
+
+# 53. REGRESSION TEST: Duplicate detection for adjacent panels vs genuinely duplicated boxes
+def test_adjacent_panels_with_slight_box_overlap_not_duplicates():
+    # Two adjacent bays side-by-side along grid line X=300
+    # Bay 1: X from 100 to 300, Y from 100 to 200 (width 200, height 100, center 200, 150)
+    # Bay 2: X from 280 to 480, Y from 100 to 200 (width 200, height 100, center 380, 150)
+    # Overlap width = 20 px along shared border (10% overlap, inter_ratio_min = 2000/20000 = 0.10 < 0.25)
+    box_bay1 = Geometry(page_id="p1", bbox=(100.0, 100.0, 300.0, 200.0))
+    box_bay2 = Geometry(page_id="p1", bbox=(280.0, 100.0, 480.0, 200.0))
+
+    obs_bay1 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="Bay 1")
+    obs_bay2 = obs(mark="S1", length_m=6.0, width_m=3.0, notes="Bay 2")
+    object.__setattr__(obs_bay1.record, "geometry", box_bay1)
+    object.__setattr__(obs_bay2.record, "geometry", box_bay2)
+
+    observed = [obs_bay1, obs_bay2]
+    issues = check(observed, quantify(observed, FRAME), FRAME)
+    # Must NOT be flagged as duplicate_mark!
+    assert not any(i.code == "duplicate_mark" for i in issues)
+
+
+def test_genuinely_duplicated_detection_boxes_flagged():
+    # Two detection boxes for the SAME bay, slightly shifted/jittered
+    # Box 1: (100, 100, 300, 200) -> center (200, 150), area 20000
+    # Box 2: (130, 105, 330, 205) -> center (230, 155), area 20000
+    # dx = 30 < 100 (0.5*w), dy = 5 < 50 (0.5*h) -> same bay center
+    # Overlap: (130, 105, 300, 200) -> w=170, h=95 -> area 16150
+    # IoU = 16150 / (40000 - 16150) = 0.677 >= 0.20
+    box1 = Geometry(page_id="p1", bbox=(100.0, 100.0, 300.0, 200.0))
+    box2 = Geometry(page_id="p1", bbox=(130.0, 105.0, 330.0, 205.0))
+
+    obs1 = obs(mark="S1", length_m=6.0, width_m=3.0)
+    obs2 = obs(mark="S1", length_m=6.0, width_m=3.0)
+    object.__setattr__(obs1.record, "geometry", box1)
+    object.__setattr__(obs2.record, "geometry", box2)
+
+    observed = [obs1, obs2]
+    issues = check(observed, quantify(observed, FRAME), FRAME)
+    assert any(i.code == "duplicate_mark" and i.severity == "warning" for i in issues)

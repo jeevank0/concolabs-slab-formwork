@@ -43,10 +43,11 @@ Measurement rules followed:
 """
 
 import math
+import re
 from collections import defaultdict
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ...pre.frame import Frame
 from .. import registry
@@ -54,6 +55,267 @@ from ..contracts import BoqItem, ElementSpec, Geometry, Issue, Observed
 
 KEY = "slab_formwork"
 SECTION = "In-situ concrete formwork"
+
+
+def extract_opening_dims_from_notes(notes: str | None) -> tuple[float, float] | None:
+    """Extract reliable opening dimensions from notes if explicitly stated.
+
+    Inference policy:
+    1. Explicit units:
+       - 'mm': converted to metres (/ 1000.0). E.g. '800 x 600 mm', '800mm x 600mm'.
+       - 'm': retained as metres. E.g. '1.2 x 0.9 m', '0.8m x 0.6m'.
+       - Mixed units (e.g. '800mm x 0.6m'): each converted according to its unit.
+    2. Unitless structural drawing convention:
+       - If both dimensions >= 50.0 (and <= 10000.0): inferred as millimetres (e.g. '800 x 600' -> 0.8 x 0.6 m).
+       - If both dimensions < 10.0 and at least one has an explicit decimal point (e.g. '0.8 x 0.6', '1.5 x 2.0'):
+         inferred as metres.
+       - Genuinely ambiguous cases (e.g. unitless small integers '1 x 1', '2 x 3', numbers between 10 and 50,
+         mixed magnitudes '800 x 2'): returns None. A validation warning will be emitted in check().
+    3. Unrelated notes & negative contexts:
+       - Notes describing beams, columns, walls, slabs, or rebar (e.g. 'Beam 300 x 600 near opening')
+         or separated by sentence breaks ('. ', '; ') are rejected (returns None).
+       - Negated contexts ('no opening', 'without opening', 'opening deleted', 'adjacent bay') are rejected.
+    """
+    if not notes:
+        return None
+
+    # Check for negative or external bay indicators
+    if re.search(r"\b(?:no|none|without|removed|deleted|adjacent\s+bay|other\s+bay)\b", notes, re.IGNORECASE):
+        return None
+
+    # Opening must be specifically introduced by opening/void/penetration keyword
+    pattern = (
+        r"\b(?:opening|void|penetration)\b"
+        r"(?:[^\w\n\.\;\-]|labelled|labeled|size|dim|dims|measuring|of|at|approx|approximately|no\.?|\#\d+)*?"
+        r"(-?\d+(?:\.\d+)?)\s*(mm|m)?\s*(?:[xX×]|by)\s*(-?\d+(?:\.\d+)?)\s*(mm|m)?"
+    )
+    match = re.search(pattern, notes, re.IGNORECASE)
+    if not match:
+        return None
+
+    d1_raw, u1, d2_raw, u2 = match.groups()
+
+    # Verify no structural nouns exist between keyword and dimensions
+    matched_text = match.group(0)
+    if re.search(
+        r"\b(?:beam|column|wall|slab|panel|bay|bar|rebar|drop|step|joist|spacing)\b", matched_text, re.IGNORECASE
+    ):
+        return None
+
+    try:
+        d1 = float(d1_raw)
+        d2 = float(d2_raw)
+    except (ValueError, TypeError):
+        return None
+
+    if d1 <= 0 or d2 <= 0:
+        return None
+
+    unit = (u1 or u2 or "").lower() if (u1 or u2) else None
+
+    # If explicit units are provided on both and they differ
+    if u1 and u2 and u1.lower() != u2.lower():
+        u1_l = u1.lower()
+        u2_l = u2.lower()
+        if u1_l == "mm":
+            d1 /= 1000.0
+        if u2_l == "mm":
+            d2 /= 1000.0
+    elif unit == "mm":
+        d1 /= 1000.0
+        d2 /= 1000.0
+    elif unit == "m":
+        pass
+    else:
+        # Unitless inference policy
+        # 1. Both dimensions >= 50.0: standard structural drawing millimetres
+        if 50.0 <= d1 <= 10000.0 and 50.0 <= d2 <= 10000.0:
+            d1 /= 1000.0
+            d2 /= 1000.0
+        # 2. Both dimensions < 10.0 with explicit decimal points: metres
+        elif d1 < 10.0 and d2 < 10.0 and ("." in d1_raw or "." in d2_raw):
+            pass
+        else:
+            # Genuinely ambiguous (e.g. '1 x 1', '2 x 3', '15 x 20', '800 x 2')
+            return None
+
+    # Physical bounds check for a formed slab opening: between 50 mm (0.05 m) and 25 m
+    if not (0.05 <= d1 <= 25.0 and 0.05 <= d2 <= 25.0):
+        return None
+
+    return round(max(d1, d2), 4), round(min(d1, d2), 4)
+
+
+def check_ambiguous_opening_notes(notes: str | None) -> str | None:
+    """Check if notes contain an opening dimension pattern that could not be reliably resolved."""
+    if not notes:
+        return None
+    if re.search(r"\b(?:no|none|without|removed|deleted)\b", notes, re.IGNORECASE):
+        return None
+    pattern = (
+        r"\b(?:opening|void|penetration)\b"
+        r"(?:[^\w\n\.\;\-]|labelled|labeled|size|dim|dims|measuring|of|at|approx|approximately|no\.?|\#\d+)*?"
+        r"(-?\d+(?:\.\d+)?)\s*(mm|m)?\s*(?:[xX×]|by)\s*(-?\d+(?:\.\d+)?)\s*(mm|m)?"
+    )
+    match = re.search(pattern, notes, re.IGNORECASE)
+    if not match:
+        return None
+    matched_text = match.group(0)
+    if re.search(
+        r"\b(?:beam|column|wall|slab|panel|bay|bar|rebar|drop|step|joist|spacing)\b", matched_text, re.IGNORECASE
+    ):
+        return None
+    if extract_opening_dims_from_notes(notes) is None:
+        return matched_text
+    return None
+
+
+def _compute_iou(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> float:
+    """Compute Intersection-over-Union (IoU) of two bounding boxes (x0, y0, x1, y1)."""
+    x0 = max(b1[0], b2[0])
+    y0 = max(b1[1], b2[1])
+    x1 = min(b1[2], b2[2])
+    y1 = min(b1[3], b2[3])
+    inter_w = max(0.0, x1 - x0)
+    inter_h = max(0.0, y1 - y0)
+    inter_area = inter_w * inter_h
+    if inter_area == 0.0:
+        return 0.0
+    area1 = max(0.0, b1[2] - b1[0]) * max(0.0, b1[3] - b1[1])
+    area2 = max(0.0, b2[2] - b2[0]) * max(0.0, b2[3] - b2[1])
+    union_area = area1 + area2 - inter_area
+    if union_area <= 0.0:
+        return 0.0
+    return inter_area / union_area
+
+
+def _extract_bay_tokens(notes: str | None) -> set[str]:
+    """Extract distinguishing bay, grid, and location tokens from notes."""
+    if not notes:
+        return set()
+    text = notes.lower()
+    tokens = set()
+    for m in re.finditer(r"\bgrids?\s+([a-z0-9\-]+(?:\s*/\s*[a-z0-9\-]+)?)", text):
+        tokens.add(m.group(0).replace(" ", ""))
+    for m in re.finditer(r"\bbay\s+([a-z0-9\-]+)", text):
+        tokens.add(m.group(0).replace(" ", ""))
+    for loc in ["upper-left", "upper-right", "lower-left", "lower-right", "north", "south", "east", "west"]:
+        if loc in text:
+            tokens.add(loc)
+    return tokens
+
+
+def _is_duplicate_pair(o1: Observed, o2: Observed) -> bool:
+    """Determine whether two observations are genuine duplicates rather than distinct panels sharing a mark.
+
+    Rules:
+    1. Must share mark and storey.
+    2. Dimensions: if length, width, or thickness differ significantly, they are distinct panels.
+    3. Spatial overlap (if both have geometry on same page):
+       - If boxes are disjoint (iou == 0.0): distinct panels on drawing, unless notes explicitly
+         claim the exact same bay.
+       - If substantial spatial overlap (iou >= 0.20 or inter_ratio_min >= 0.25): duplicate detection
+         (even if IoU < 0.5, because physical slab bays do not overlap on a floor plan).
+    4. Distinguishing notes:
+       - If both have notes with different bay/grid/location tokens (e.g. Grid A-B vs Grid B-C),
+         they are distinct panels.
+       - If notes have identical bay tokens or identical non-empty text, they are duplicates.
+    5. Inconclusive evidence (e.g. identical dimensions, no geometry, missing notes):
+       - Prefer a conservative warning (return True) so QS can review and verify double-counting.
+    """
+    if o1.record.storey != o2.record.storey:
+        return False
+
+    if o1.data.mark.strip().lower() != o2.data.mark.strip().lower():
+        return False
+
+    # Check dimensions: if length, width, or thickness differ, they are distinct slabs
+    dims_differ = (
+        not math.isclose(o1.data.length_m, o2.data.length_m, abs_tol=0.05)
+        or not math.isclose(o1.data.width_m, o2.data.width_m, abs_tol=0.05)
+        or not math.isclose(o1.data.thickness_m, o2.data.thickness_m, abs_tol=0.01)
+    )
+    if dims_differ:
+        return False
+
+    # 1. Bounding box check (if both have geometry on same page)
+    if o1.record.geometry and o2.record.geometry:
+        if o1.record.geometry.page_id == o2.record.geometry.page_id:
+            b1 = o1.record.geometry.bbox
+            b2 = o2.record.geometry.bbox
+            iou = _compute_iou(b1, b2)
+
+            inter_w = max(0.0, min(b1[2], b2[2]) - max(b1[0], b2[0]))
+            inter_h = max(0.0, min(b1[3], b2[3]) - max(b1[1], b2[1]))
+            inter_area = inter_w * inter_h
+            area1 = max(0.0, b1[2] - b1[0]) * max(0.0, b1[3] - b1[1])
+            area2 = max(0.0, b2[2] - b2[0]) * max(0.0, b2[3] - b2[1])
+            min_area = min(area1, area2) if (area1 > 0 and area2 > 0) else 0.0
+            inter_ratio_min = (inter_area / min_area) if min_area > 0 else 0.0
+
+            # Disjoint boxes on same page: physically distinct bays
+            if inter_area == 0.0:
+                t1 = _extract_bay_tokens(o1.data.notes)
+                t2 = _extract_bay_tokens(o2.data.notes)
+                if t1 and t2 and t1 == t2:
+                    return True
+                return False
+
+            # Check center distance to distinguish adjacent bays from duplicate boxes of the same bay
+            w1 = b1[2] - b1[0]
+            h1 = b1[3] - b1[1]
+            w2 = b2[2] - b2[0]
+            h2 = b2[3] - b2[1]
+            cx1 = (b1[0] + b1[2]) / 2.0
+            cy1 = (b1[1] + b1[3]) / 2.0
+            cx2 = (b2[0] + b2[2]) / 2.0
+            cy2 = (b2[1] + b2[3]) / 2.0
+            dx = abs(cx1 - cx2)
+            dy = abs(cy1 - cy2)
+            min_w = min(w1, w2)
+            min_h = min(h1, h2)
+
+            is_different_bay_center = (min_w > 0 and dx >= 0.5 * min_w) or (min_h > 0 and dy >= 0.5 * min_h)
+
+            if is_different_bay_center:
+                t1 = _extract_bay_tokens(o1.data.notes)
+                t2 = _extract_bay_tokens(o2.data.notes)
+                if t1 and t2 and t1 == t2:
+                    return True  # Notes contradict spatial separation
+                # Slight boundary bleed between adjacent distinct panels
+                if inter_ratio_min < 0.25:
+                    return False
+                # If overlap is unexpectedly large despite different centers, treat as inconclusive -> warn
+                return True
+
+            # Centers are close (same bay region):
+            # Substantial spatial overlap indicates duplicate detection of the same panel
+            if iou >= 0.20 or inter_ratio_min >= 0.25:
+                t1 = _extract_bay_tokens(o1.data.notes)
+                t2 = _extract_bay_tokens(o2.data.notes)
+                if t1 and t2 and t1 != t2:
+                    return False
+                return True
+
+    # 2. Check notes for distinguishing bay/grid/location information
+    t1 = _extract_bay_tokens(o1.data.notes)
+    t2 = _extract_bay_tokens(o2.data.notes)
+    if t1 and t2:
+        if t1 != t2:
+            return False
+        return True
+
+    n1 = (o1.data.notes or "").strip().lower()
+    n2 = (o2.data.notes or "").strip().lower()
+
+    if n1 and n2:
+        if n1 != n2:
+            return False
+        return True
+
+    # 3. Missing notes on at least one observation without geometry proving distinction:
+    # Evidence is inconclusive -> conservative warning to alert the QS
+    return True
 
 
 def thickness_band(thickness_m: float) -> str:
@@ -111,6 +373,12 @@ class SlabFormwork(BaseModel):
 
     # Voids / Openings
     opening_count: int = Field(default=0, ge=0, description="Number of openings or voids in the slab")
+    opening_length_m: float | None = Field(
+        default=None, gt=0, description="Length of opening in metres (e.g. 0.8 for 800 mm)"
+    )
+    opening_width_m: float | None = Field(
+        default=None, gt=0, description="Width of opening in metres (e.g. 0.6 for 600 mm)"
+    )
     opening_area_m2: float = Field(default=0.0, ge=0, description="Total area of all openings in m2")
     voids_over_5m2_area_m2: float = Field(
         default=0.0, ge=0, description="Total area of voids individually exceeding 5 m2 to deduct from soffit (m2)"
@@ -133,6 +401,19 @@ class SlabFormwork(BaseModel):
     )
     wall_perimeter_m: float = Field(
         default=0.0, ge=0, description="Boundary perimeter with concrete walls/columns (concrete-to-concrete)"
+    )
+    internal_edge_perimeter_m: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            "Length of internal shared panel boundaries with adjacent slab bays or interior beams (m) to deduct "
+            "from this panel's nominal perimeter. Note: because an internal boundary line is shared by two adjacent "
+            "panels, each panel contributes its own shared boundary length (counted on each panel's perimeter). "
+            "Across all panels, the sum of internal_edge_perimeter_m equals twice the length of unique physical "
+            "shared seams, deducting internal edges from the combined panel perimeters to yield the overall "
+            "exterior slab perimeter (e.g. four 6x3m panels in a 2x2 grid have combined perimeter 72m, exterior "
+            "perimeter 36m, physical seams 18m, and internal_edge_perimeter_m = 9m per panel, deducting 36m total)."
+        ),
     )
     exposed_edge_length_m: float | None = Field(
         default=None,
@@ -166,6 +447,41 @@ class SlabFormwork(BaseModel):
         default="plain", description="Concrete finish class: plain (standard) or special"
     )
     notes: str | None = Field(default=None, description="Measurement notes, drawing references, or QS assumptions")
+
+    @model_validator(mode="after")
+    def _derive_and_validate_geometry(self) -> "SlabFormwork":
+        # 1. Opening geometry derivation
+        # Trustworthy explicit fields check: do not overwrite if dimensions, area, or perimeter were provided
+        has_explicit_opening = (
+            self.opening_length_m is not None
+            or self.opening_width_m is not None
+            or self.opening_area_m2 > 0.0
+            or self.opening_perimeter_m > 0.0
+        )
+        if not has_explicit_opening:
+            extracted = extract_opening_dims_from_notes(self.notes)
+            if extracted is not None:
+                self.opening_length_m, self.opening_width_m = extracted
+                if self.opening_count == 0:
+                    self.opening_count = 1
+
+        # If opening dimensions are available, derive area and perimeter if not explicitly set
+        if self.opening_length_m is not None and self.opening_width_m is not None:
+            if self.opening_count == 0:
+                self.opening_count = 1
+            if self.opening_area_m2 == 0.0:
+                self.opening_area_m2 = round(self.opening_length_m * self.opening_width_m, 4)
+            if self.opening_perimeter_m == 0.0:
+                self.opening_perimeter_m = round(2.0 * (self.opening_length_m + self.opening_width_m), 4)
+
+            # Classify under / over 5 m2 void rules if breakdown is not manually specified
+            if self.voids_over_5m2_area_m2 == 0.0 and self.voids_under_5m2_area_m2 == 0.0:
+                if self.opening_area_m2 <= 5.0:
+                    self.voids_under_5m2_area_m2 = self.opening_area_m2
+                else:
+                    self.voids_over_5m2_area_m2 = self.opening_area_m2
+
+        return self
 
 
 def measure(geometry: Geometry, frame: Frame) -> dict[str, float]:
@@ -332,22 +648,73 @@ def quantify(observed: list[Observed], frame: Frame) -> list[BoqItem]:
                 )
 
         # 6. Outer slab edges (NRM 2 Item 15)
+        edge_h = slab.edge_height_m if slab.edge_height_m is not None else slab.thickness_m
         if slab.exposed_edge_length_m is not None:
             exposed_edge_single = slab.exposed_edge_length_m
+            total_exposed_edge = exposed_edge_single * slab.count
+            edge_basis = f"Exposed perimeter {total_exposed_edge:.3f} m, height {edge_h:.3f} m"
+            is_unverified_edge = False
         else:
             if slab.slope_degrees > 0:
                 cos_slope = math.cos(math.radians(slab.slope_degrees))
                 nominal_perimeter = 2.0 * (slab.length_m / cos_slope + slab.width_m)
             else:
                 nominal_perimeter = 2.0 * (slab.length_m + slab.width_m)
-            deductions_from_perimeter = slab.edge_beam_perimeter_m + slab.wall_perimeter_m
+            deductions_from_perimeter = (
+                slab.edge_beam_perimeter_m + slab.wall_perimeter_m + slab.internal_edge_perimeter_m
+            )
             exposed_edge_single = max(0.0, nominal_perimeter - deductions_from_perimeter)
+            total_exposed_edge = exposed_edge_single * slab.count
 
-        total_exposed_edge = exposed_edge_single * slab.count
-        edge_h = slab.edge_height_m if slab.edge_height_m is not None else slab.thickness_m
+            # Panel/bay context: unclassified boundaries in multi-panel floors require explicit QS classification
+            is_panel_context = (
+                len(observed) > 1
+                or any(k in (slab.notes or "").lower() for k in ["panel", "bay", "grid", "quadrant"])
+            )
+            is_unverified_edge = (
+                is_panel_context
+                and exposed_edge_single > 0.05
+                and slab.internal_edge_perimeter_m == 0
+            )
+
+            if is_unverified_edge:
+                if slab.count == 1:
+                    if deductions_from_perimeter > 0:
+                        edge_basis = (
+                            f"Unverified edge: nominal perimeter {nominal_perimeter:.3f} m - deductions "
+                            f"{deductions_from_perimeter:.3f} m = {exposed_edge_single:.3f} m "
+                            f"(subject to boundary classification), height {edge_h:.3f} m"
+                        )
+                    else:
+                        edge_basis = (
+                            f"Unverified edge: nominal perimeter {nominal_perimeter:.3f} m "
+                            f"(subject to boundary classification), height {edge_h:.3f} m"
+                        )
+                else:
+                    edge_basis = (
+                        f"Unverified edge: {slab.count} x ({nominal_perimeter:.3f} - {deductions_from_perimeter:.3f}) "
+                        f"= {total_exposed_edge:.3f} m (subject to boundary classification), "
+                        f"height {edge_h:.3f} m"
+                    )
+            else:
+                if slab.count == 1:
+                    if deductions_from_perimeter > 0:
+                        edge_basis = (
+                            f"Exposed perimeter: nominal {nominal_perimeter:.3f} m - deductions "
+                            f"{deductions_from_perimeter:.3f} m = {exposed_edge_single:.3f} m, height {edge_h:.3f} m"
+                        )
+                    else:
+                        edge_basis = f"Exposed perimeter {nominal_perimeter:.3f} m, height {edge_h:.3f} m"
+                else:
+                    edge_basis = (
+                        f"Exposed perimeter: {slab.count} x "
+                        f"({nominal_perimeter:.3f} - {deductions_from_perimeter:.3f}) = {total_exposed_edge:.3f} m, "
+                        f"height {edge_h:.3f} m"
+                    )
 
         if total_exposed_edge > 0 and edge_h > 0:
             edge_h_mm = int(round(edge_h * 1000))
+            unverified_suffix = " (unverified boundaries)" if is_unverified_edge else ""
             if edge_h <= 0.500:
                 items.append(
                     BoqItem(
@@ -355,28 +722,33 @@ def quantify(observed: list[Observed], frame: Frame) -> list[BoqItem]:
                         element=KEY,
                         section=SECTION,
                         item_code="15",
-                        description=f"Edge of slab, {edge_h_mm} high",
+                        description=f"Edge of slab, {edge_h_mm} high{unverified_suffix}",
                         quantity=round(total_exposed_edge, 3),
                         unit="m",
                         storey=storey,
                         observation_ids=[obs_id],
-                        basis=f"Exposed perimeter {total_exposed_edge:.3f} m, height {edge_h:.3f} m",
+                        basis=edge_basis,
                     )
                 )
             else:
                 edge_area = total_exposed_edge * edge_h
+                basis_str = (
+                    f"{edge_basis} -> {total_exposed_edge:.3f} m x {edge_h:.3f} m = {edge_area:.3f} m2"
+                    if is_unverified_edge
+                    else f"{total_exposed_edge:.3f} m x {edge_h:.3f} m"
+                )
                 items.append(
                     BoqItem(
                         id=f"{KEY}:{obs_id}:edge",
                         element=KEY,
                         section=SECTION,
                         item_code="15",
-                        description=f"Edge of slab, {edge_h_mm} high (over 500 high)",
+                        description=f"Edge of slab, {edge_h_mm} high (over 500 high){unverified_suffix}",
                         quantity=round(edge_area, 3),
                         unit="m2",
                         storey=storey,
                         observation_ids=[obs_id],
-                        basis=f"{total_exposed_edge:.3f} m x {edge_h:.3f} m",
+                        basis=basis_str,
                     )
                 )
 
@@ -557,7 +929,9 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
             )
 
         # 3. Perimeter consistency
-        boundary_deductions = slab.edge_beam_perimeter_m + slab.wall_perimeter_m
+        boundary_deductions = (
+            slab.edge_beam_perimeter_m + slab.wall_perimeter_m + slab.internal_edge_perimeter_m
+        )
         if slab.gross_area_m2 is not None:
             # Irregular slab: 2 * (length + width) is only a bounding box approximation.
             # Do not raise a blocking error for irregular perimeters.
@@ -589,8 +963,10 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
                     Issue(
                         code="perimeter_deduction_exceeded",
                         message=(
-                            f"{slab.mark}: edge beam ({slab.edge_beam_perimeter_m:.2f} m) and wall perimeter "
-                            f"({slab.wall_perimeter_m:.2f} m) exceed slab perimeter ({max_sloping_perimeter:.2f} m)"
+                            f"{slab.mark}: boundary deductions ({boundary_deductions:.2f} m: edge beam "
+                            f"{slab.edge_beam_perimeter_m:.2f} m, wall {slab.wall_perimeter_m:.2f} m, "
+                            f"internal edge {slab.internal_edge_perimeter_m:.2f} m) exceed perimeter "
+                            f"({max_sloping_perimeter:.2f} m)"
                         ),
                         severity="error",
                         observation_ids=[obs_id],
@@ -603,15 +979,82 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
                             code="perimeter_breakdown_exceeded",
                             message=(
                                 f"{slab.mark}: sum of exposed edge ({slab.exposed_edge_length_m:.2f} m), edge beam "
-                                f"({slab.edge_beam_perimeter_m:.2f} m), and wall "
-                                f"({slab.wall_perimeter_m:.2f} m) exceeds perimeter ({max_sloping_perimeter:.2f} m)"
+                                f"({slab.edge_beam_perimeter_m:.2f} m), wall ({slab.wall_perimeter_m:.2f} m), and "
+                                f"internal edge ({slab.internal_edge_perimeter_m:.2f} m) exceeds perimeter "
+                                f"({max_sloping_perimeter:.2f} m)"
                             ),
                             severity="error",
                             observation_ids=[obs_id],
                         )
                     )
+            elif slab.exposed_edge_length_m is None:
+                unclassified = max_sloping_perimeter - boundary_deductions
+                is_panel_context = (
+                    len(observed) > 1
+                    or any(k in (slab.notes or "").lower() for k in ["panel", "bay", "grid", "quadrant"])
+                )
+                if is_panel_context and unclassified > 0.05 and slab.internal_edge_perimeter_m == 0:
+                    issues.append(
+                        Issue(
+                            code="panel_edge_unverified",
+                            message=(
+                                f"{slab.mark}: exposed_edge_length_m is omitted for panel/bay observation. "
+                                f"Boundary classification is incomplete: {unclassified:.2f} m of perimeter is "
+                                f"unclassified and derived as outer slab edge formwork. If boundaries are shared "
+                                f"with adjacent panels or bounded by edge beams/walls, specify "
+                                f"'internal_edge_perimeter_m', 'edge_beam_perimeter_m', or "
+                                f"'exposed_edge_length_m: 0' to prevent overcounting slab edges."
+                            ),
+                            severity="warning",
+                            observation_ids=[obs_id],
+                        )
+                    )
 
         # 4. Opening deduction rules & inconsistency checks
+        ambiguous_callout = check_ambiguous_opening_notes(slab.notes)
+        if ambiguous_callout:
+            issues.append(
+                Issue(
+                    code="opening_dimensions_ambiguous",
+                    message=(
+                        f"{slab.mark}: opening callout '{ambiguous_callout}' in notes lacks clear units "
+                        f"or is ambiguous. Specify explicit units (e.g. '800 x 600 mm' or '0.8 x 0.6 m') "
+                        f"or set opening_length_m and opening_width_m."
+                    ),
+                    severity="warning",
+                    observation_ids=[obs_id],
+                )
+            )
+
+        if slab.opening_count > 0:
+            has_dimensions = slab.opening_length_m is not None and slab.opening_width_m is not None
+            has_geometry = slab.opening_area_m2 > 0 or slab.opening_perimeter_m > 0
+            if not has_dimensions and not has_geometry:
+                issues.append(
+                    Issue(
+                        code="opening_dimensions_missing",
+                        message=(
+                            f"{slab.mark}: {slab.opening_count} opening(s) recorded, but opening dimensions "
+                            f"(length/width), area, or perimeter are missing. Specify opening dimensions or perimeter "
+                            f"to measure vertical edge formwork under NRM 2 Item 15."
+                        ),
+                        severity="warning",
+                        observation_ids=[obs_id],
+                    )
+                )
+            elif slab.opening_perimeter_m == 0:
+                issues.append(
+                    Issue(
+                        code="opening_perimeter_missing",
+                        message=(
+                            f"{slab.mark}: {slab.opening_count} opening(s) recorded but opening_perimeter_m is 0. "
+                            f"Opening edges require vertical formwork under NRM 2 item 15."
+                        ),
+                        severity="warning",
+                        observation_ids=[obs_id],
+                    )
+                )
+
         if slab.voids_over_5m2_area_m2 > 0 and slab.voids_over_5m2_area_m2 <= 5.0:
             issues.append(
                 Issue(
@@ -667,19 +1110,6 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
                         f"per NRM 2 item 13 note 6. Opening perimeter is formed as edge."
                     ),
                     severity="info",
-                    observation_ids=[obs_id],
-                )
-            )
-
-        if slab.opening_count > 0 and slab.opening_perimeter_m == 0:
-            issues.append(
-                Issue(
-                    code="opening_perimeter_missing",
-                    message=(
-                        f"{slab.mark}: {slab.opening_count} opening(s) recorded but opening_perimeter_m is 0. "
-                        f"Opening edges require vertical formwork under NRM 2 item 15."
-                    ),
-                    severity="warning",
                     observation_ids=[obs_id],
                 )
             )
@@ -770,18 +1200,38 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
                 )
             )
 
-    # 7. Duplicate marks on same storey
-    by_mark: dict[tuple[str, str | None], list[str]] = defaultdict(list)
-    for obs in observed:
-        by_mark[(obs.data.mark, obs.record.storey)].append(obs.record.id)
-    for (mark, storey), ids in by_mark.items():
-        if len(ids) > 1:
+    # 7. Duplicate marks check (distinguishing genuine duplicates from distinct panels sharing a mark)
+    by_mark_storey: dict[tuple[str, str | None], list[Observed]] = defaultdict(list)
+    for o in observed:
+        by_mark_storey[(o.data.mark.strip().lower(), o.record.storey)].append(o)
+
+    for (_mark_key, storey), group in by_mark_storey.items():
+        if len(group) <= 1:
+            continue
+
+        duplicate_pairs: set[tuple[str, str]] = set()
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                o1 = group[i]
+                o2 = group[j]
+                if _is_duplicate_pair(o1, o2):
+                    duplicate_pairs.add((o1.record.id, o2.record.id))
+
+        if duplicate_pairs:
+            duplicate_ids: set[str] = set()
+            for id1, id2 in duplicate_pairs:
+                duplicate_ids.add(id1)
+                duplicate_ids.add(id2)
+            display_mark = group[0].data.mark
             issues.append(
                 Issue(
                     code="duplicate_mark",
-                    message=f"{mark} appears {len(ids)} times on {storey or 'no storey'}; check for double counting",
+                    message=(
+                        f"{display_mark} appears to have duplicate observations on "
+                        f"{storey or 'no storey'}; check for double counting"
+                    ),
                     severity="warning",
-                    observation_ids=ids,
+                    observation_ids=sorted(duplicate_ids),
                 )
             )
 
