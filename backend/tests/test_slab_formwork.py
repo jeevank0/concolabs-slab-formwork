@@ -222,7 +222,7 @@ def test_missing_or_inconsistent_qualifying_opening_data():
     issues_invalid = check([slab_invalid_threshold], quantify([slab_invalid_threshold], FRAME), FRAME)
     assert any(i.code == "invalid_void_threshold" and i.severity == "error" for i in issues_invalid)
 
-    # Inconsistent data: sum of breakdowns exceeds total opening area
+    # Inconsistent data: sum of breakdowns exceeds total opening area (blocking error)
     slab_mismatch = obs(
         length_m=10.0,
         width_m=6.0,
@@ -232,7 +232,7 @@ def test_missing_or_inconsistent_qualifying_opening_data():
         voids_under_5m2_area_m2=4.0,  # 6.0 + 4.0 = 10.0 > 8.0
     )
     issues_mismatch = check([slab_mismatch], quantify([slab_mismatch], FRAME), FRAME)
-    assert any(i.code == "opening_breakdown_mismatch" and i.severity == "warning" for i in issues_mismatch)
+    assert any(i.code == "opening_breakdown_mismatch" and i.severity == "error" for i in issues_mismatch)
 
 
 # 7. Edge beams replacing separately measured slab edges
@@ -291,11 +291,11 @@ def test_steps_and_drops_with_deduplication():
     # Total horizontal soffit contact area = 91 + 9 = 100 m2 (exact gross footprint, no double counting!)
     assert base_soffit.quantity + drop_soffit.quantity == 100.0
 
-    # Vertical step: 12.0 m, 150 mm high (item 29)
+    # Vertical step in soffit: 12.0 m, 150 mm high (NRM 2 Item 30 for soffit steps)
     step_item = next(it for it in items if it.id.endswith(":step"))
     assert step_item.unit == "m"
     assert step_item.quantity == 12.0
-    assert step_item.item_code == "29"
+    assert step_item.item_code == "30"
 
 
 # 10. Sloping slab true surface area conversion
@@ -590,3 +590,236 @@ def test_worked_example_brief_part_7():
     assert soffit_b.quantity == pytest.approx(16.465, abs=0.001)
     assert opening_edge_b.quantity == 4.00
     assert not any(it.id.endswith(":edge") for it in items_b)
+
+
+# 20. REGRESSION TEST: Count multiplier (count > 1) across all items
+def test_count_multiplier_across_all_items():
+    slab = obs(
+        mark="S_MULT",
+        length_m=6.0,
+        width_m=4.0,
+        thickness_m=0.20,
+        count=3,
+        beam_deduction_m2=2.0,
+        opening_count=1,
+        opening_perimeter_m=4.0,
+        drop_area_m2=3.0,
+        drop_thickness_m=0.35,
+        step_length_m=6.0,
+        step_height_m=0.15,
+    )
+    items = quantify([slab], FRAME)
+
+    # Base soffit: 3 bays x (24 - 2 beam - 3 drop) = 3 x 19 = 57.0 m2
+    base_soffit = next(it for it in items if it.id.endswith(":soffit"))
+    assert base_soffit.quantity == 57.0
+    assert base_soffit.basis == "3 x (24.000 - 5.000)"
+
+    # Drop soffit: 3 bays x 3.0 = 9.0 m2
+    drop_soffit = next(it for it in items if it.id.endswith(":drop_soffit"))
+    assert drop_soffit.quantity == 9.0
+
+    # Step: 3 bays x 6.0 = 18.0 m
+    step_item = next(it for it in items if it.id.endswith(":step"))
+    assert step_item.quantity == 18.0
+    assert step_item.unit == "m"
+    assert step_item.item_code == "30"
+
+    # Outer edge: 3 bays x 20.0 = 60.0 m
+    edge_item = next(it for it in items if it.id.endswith(":edge"))
+    assert edge_item.quantity == 60.0
+
+    # Opening edge: 3 bays x 4.0 = 12.0 m
+    opening_edge = next(it for it in items if it.id.endswith(":opening_edge"))
+    assert opening_edge.quantity == 12.0
+
+
+# 21. REGRESSION TEST: Sloping top formwork does not deduct sub-slab downstands or drops
+def test_sloping_top_formwork_with_beam_deductions_and_drops():
+    # 6.0 x 4.0 m plan = 24.0 m2 plan. Slope 30° -> true surface area = 24 / cos(30°) = 27.713 m2
+    # Downstand beam: 4.0 m2 below slab
+    # Drop panel: 3.0 m2 below slab
+    # Column: 0.5 m2 passing through slab
+    # Large void: 6.0 m2 opening
+    slab = obs(
+        mark="S_SLOPE_COMPLEX",
+        length_m=6.0,
+        width_m=4.0,
+        slope_degrees=30.0,
+        thickness_m=0.20,
+        beam_deduction_m2=4.0,
+        drop_area_m2=3.0,
+        column_deduction_m2=0.5,
+        opening_count=1,
+        opening_area_m2=6.0,
+        voids_over_5m2_area_m2=6.0,
+        opening_perimeter_m=10.0,
+    )
+    items = quantify([slab], FRAME)
+    true_gross = 24.0 / math.cos(math.radians(30.0))
+
+    # Soffit (Item 18): deducts beams, drop, column, and large void
+    # Net soffit = 27.713 - (4.0 + 3.0 + 0.5 + 6.0) = 27.713 - 13.5 = 14.213 m2
+    soffit_item = next(it for it in items if it.item_code == "18")
+    assert soffit_item.quantity == pytest.approx(round(true_gross - 13.5, 3), abs=0.001)
+
+    # Sloping top surface (Item 28):
+    # Only deducts large void (6.0) and penetrating column (0.5).
+    # MUST NOT deduct downstand beam (4.0) or drop soffit (3.0)!
+    # Net top = 27.713 - (6.0 + 0.5) = 27.713 - 6.5 = 21.213 m2
+    top_item = next(it for it in items if it.item_code == "28")
+    expected_top = round(true_gross - 6.5, 3)
+    assert top_item.quantity == pytest.approx(expected_top, abs=0.001)
+    assert top_item.quantity > soffit_item.quantity  # top formwork covers the continuous top over downstands!
+
+
+# 22. REGRESSION TEST: Irregular slab perimeter does not raise blocking error
+def test_irregular_slab_perimeter_warning_not_blocking_error(client, project_with_pages):
+    project_id, pages = project_with_pages
+    page_id = pages[0]["id"]
+    client.put(f"/api/pages/{page_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Level 1", "level_m": 0.0}])
+    client.post(f"/api/projects/{project_id}/frame/freeze")
+
+    # L-shaped slab: gross_area_m2 = 120.0 m2. Bounding box length=12.0, width=10.0 (nominal 2*(12+10)=44m)
+    # Actual perimeter of L-shape with edge beams and walls = 56.0 m > 44.0 m
+    obs_data = obs(
+        mark="S_IRREG",
+        length_m=12.0,
+        width_m=10.0,
+        gross_area_m2=120.0,
+        edge_beam_perimeter_m=36.0,
+        wall_perimeter_m=20.0,  # 36 + 20 = 56 m > 44 m
+    )
+    items = quantify([obs_data], FRAME)
+    issues = check([obs_data], items, FRAME)
+
+    # Must NOT have blocking errors
+    assert not any(i.severity == "error" for i in issues)
+    # Emits warning that exposed edge was unspecified for irregular slab
+    assert any(i.code == "irregular_perimeter_unspecified" and i.severity == "warning" for i in issues)
+
+    # Post observation to API and verify confirm succeeds (not blocked with 409!)
+    resp = client.post(
+        f"/api/projects/{project_id}/elements/{KEY}/observations",
+        json={
+            "storey": "Level 1",
+            "values": {
+                "mark": "S_IRREG",
+                "length_m": 12.0,
+                "width_m": 10.0,
+                "gross_area_m2": 120.0,
+                "thickness_m": 0.20,
+                "edge_beam_perimeter_m": 36.0,
+                "wall_perimeter_m": 20.0,
+            },
+        },
+    )
+    assert resp.status_code == 200
+    confirm_resp = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_resp.status_code == 200  # Confirmed successfully!
+
+
+# 23. REGRESSION TEST: Step classification for top vs soffit (Item 29 vs Item 30)
+def test_step_item_classification_top_vs_soffit():
+    # 1. Soffit step <= 500 mm: Item 30, unit "m"
+    slab_soffit_low = obs(step_length_m=8.0, step_height_m=0.15, step_location="soffit")
+    items_s_low = quantify([slab_soffit_low], FRAME)
+    step_s_low = next(it for it in items_s_low if it.id.endswith(":step"))
+    assert step_s_low.item_code == "30"
+    assert step_s_low.unit == "m"
+    assert step_s_low.description == "Step in slab soffit, 150 high"
+
+    # 2. Soffit step > 500 mm: Item 30, unit "m2"
+    slab_soffit_high = obs(step_length_m=8.0, step_height_m=0.60, step_location="soffit")
+    items_s_high = quantify([slab_soffit_high], FRAME)
+    step_s_high = next(it for it in items_s_high if it.id.endswith(":step"))
+    assert step_s_high.item_code == "30"
+    assert step_s_high.unit == "m2"
+    assert step_s_high.quantity == 4.8
+    assert "Step in slab soffit, 600 high (over 500 high)" in step_s_high.description
+
+    # 3. Top surface step <= 500 mm: Item 29, unit "m"
+    slab_top_low = obs(step_length_m=5.0, step_height_m=0.10, step_location="top")
+    items_t_low = quantify([slab_top_low], FRAME)
+    step_t_low = next(it for it in items_t_low if it.id.endswith(":step"))
+    assert step_t_low.item_code == "29"
+    assert step_t_low.unit == "m"
+    assert step_t_low.description == "Step in slab top surface, 100 high"
+
+    # 4. Top surface step > 500 mm: Item 29, unit "m2"
+    slab_top_high = obs(step_length_m=5.0, step_height_m=0.75, step_location="top")
+    items_t_high = quantify([slab_top_high], FRAME)
+    step_t_high = next(it for it in items_t_high if it.id.endswith(":step"))
+    assert step_t_high.item_code == "29"
+    assert step_t_high.unit == "m2"
+    assert step_t_high.quantity == 3.75
+    assert "Step in slab top surface, 750 high (over 500 high)" in step_t_high.description
+
+
+# 24. REGRESSION TEST: Incomplete opening breakdown warning
+def test_incomplete_opening_breakdown_warning():
+    # Total opening area 12.0 m2 across 3 openings.
+    # User specifies voids_under_5m2_area_m2 = 3.0 m2, but leaves voids_over_5m2_area_m2 = 0.0.
+    # The remaining 9.0 m2 is unallocated. Must emit opening_deduction_ambiguity warning!
+    slab = obs(
+        length_m=10.0,
+        width_m=8.0,
+        opening_count=3,
+        opening_area_m2=12.0,
+        voids_under_5m2_area_m2=3.0,
+        voids_over_5m2_area_m2=0.0,
+    )
+    issues = check([slab], quantify([slab], FRAME), FRAME)
+    assert any(i.code == "opening_deduction_ambiguity" and i.severity == "warning" for i in issues)
+
+
+# 25. REGRESSION TEST: Impossible opening breakdown blocks Review confirmation
+def test_impossible_opening_breakdown_blocks_review(client, project_with_pages):
+    project_id, pages = project_with_pages
+    page_id = pages[0]["id"]
+    client.put(f"/api/pages/{page_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Level 1", "level_m": 0.0}])
+    client.post(f"/api/projects/{project_id}/frame/freeze")
+
+    # Total openings = 6.0 m2, but components sum to 8.0 + 3.0 = 11.0 m2 > 6.0 m2
+    resp = client.post(
+        f"/api/projects/{project_id}/elements/{KEY}/observations",
+        json={
+            "storey": "Level 1",
+            "values": {
+                "mark": "S_ERR_OPEN",
+                "length_m": 8.0,
+                "width_m": 6.0,
+                "thickness_m": 0.20,
+                "opening_count": 2,
+                "opening_area_m2": 6.0,
+                "voids_over_5m2_area_m2": 8.0,
+                "voids_under_5m2_area_m2": 3.0,
+            },
+        },
+    )
+    assert resp.status_code == 200
+
+    # Must be a blocking error
+    result = client.get(f"/api/projects/{project_id}/elements/{KEY}").json()
+    assert any(i["code"] == "opening_breakdown_mismatch" and i["severity"] == "error" for i in result["issues"])
+
+    # Review confirmation MUST be blocked with 409
+    confirm_resp = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_resp.status_code == 409
+    assert confirm_resp.json()["detail"] == "Fix errors before confirming"
+
+
+# 26. REGRESSION TEST: Drop panel missing step warning
+def test_drop_panel_missing_step_warning():
+    # Drop panel 10.0 m2 recorded, but step_length_m is 0
+    slab = obs(
+        length_m=8.0,
+        width_m=6.0,
+        drop_area_m2=10.0,
+        drop_thickness_m=0.35,
+        step_length_m=0.0,
+    )
+    issues = check([slab], quantify([slab], FRAME), FRAME)
+    assert any(i.code == "drop_step_missing" and i.severity == "warning" for i in issues)

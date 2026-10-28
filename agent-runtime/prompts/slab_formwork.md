@@ -35,8 +35,13 @@ What to submit, one observation per slab panel or bay per storey:
 - `wall_perimeter_m`: Length of boundary cast against concrete walls (concrete-to-concrete interface, no formwork).
 - `exposed_edge_length_m`: (Optional) Length of open outer slab edges requiring vertical edge formwork. If omitted, the backend derives it from the perimeter minus edge beams and walls.
 - `step_length_m` and `step_height_m`: Length and vertical height of any steps in slab soffit or top.
+- `step_location`: Location of step: `"soffit"` (default, NRM 2 Item 30) or `"top"` (NRM 2 Item 29).
 - `drop_area_m2` and `drop_thickness_m`: Area and thickness of any dropped or thickened slab zones.
+- `deduct_drop_from_base_soffit`: (Optional) Whether drop area is deducted from base slab soffit (default true).
+- `edge_height_m`: (Optional) Formed height of outer slab edges in metres (defaults to thickness_m).
+- `opening_edge_height_m`: (Optional) Formed height of opening edges in metres (defaults to thickness_m).
 - `count`: Number of identical bays (default 1).
+- `finish`: Concrete finish class: `"plain"` (standard) or `"special"`.
 - `notes`: Any relevant measurement notes, drawing references, or ambiguities to flag.
 
 If dimensions or details are missing or ambiguous (such as whether an opening is at the slab edge or internal, or whether a wall acts as permanent formwork), submit the directly observed dimensions, note the ambiguity in `notes`, and state the assumption clearly.

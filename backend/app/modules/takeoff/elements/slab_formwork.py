@@ -31,13 +31,15 @@ Measurement rules followed:
     - Over 500 mm high: measured in square metres (m2).
 - Steps and drops (NRM 2 Items 29/30 & 16):
   - Vertical formed faces at steps:
-    - Up to 500 mm high: in linear metres (m), stating height.
-    - Over 500 mm high: in square metres (m2).
+    - Item 29: Steps in plain top surfaces (<= 500 mm in m, stating height; over 500 mm in m2).
+    - Item 30: Steps in plain soffits (<= 500 mm in m, stating height; over 500 mm in m2).
   - Dropped / thickened zones: extra soffit area with thickness and propping height banding.
 - Sloping slabs and top surfaces (NRM 2 Items 18 & 28):
   - Soffit of sloping work: item 18. True surface area calculated from plan dimensions via 1/cos(slope).
     If an explicit gross_area_m2 is provided, it is taken as actual surface area (not double-corrected).
   - Top surfaces: flat slabs are open faces (no formwork). Slopes > 15 degrees: Item 28 top formwork in m2.
+    Calculated on top surface contact area (deducting penetrating columns and large voids > 5 m2;
+    sub-slab downstand beams, sub-slab walls, and drops are not deducted).
 """
 
 import math
@@ -147,6 +149,10 @@ class SlabFormwork(BaseModel):
     )
     step_height_m: float = Field(
         default=0.0, ge=0, description="Vertical height of step in metres (e.g. 0.15 for 150 mm)"
+    )
+    step_location: Literal["soffit", "top"] = Field(
+        default="soffit",
+        description="Location of step: 'soffit' (NRM 2 Item 30) or 'top' (NRM 2 Item 29)",
     )
     drop_area_m2: float = Field(default=0.0, ge=0, description="Extra soffit area of dropped / thickened zones (m2)")
     drop_thickness_m: float = Field(default=0.0, ge=0, description="Thickness of dropped / thickened zone in metres")
@@ -283,27 +289,57 @@ def quantify(observed: list[Observed], frame: Frame) -> list[BoqItem]:
             )
 
         # 5. Sloping top surfaces over 15 degrees (NRM 2 Item 28)
-        if slab.slope_degrees > 15.0 and net_soffit_area > 0:
-            items.append(
-                BoqItem(
-                    id=f"{KEY}:{obs_id}:sloping_top",
-                    element=KEY,
-                    section=SECTION,
-                    item_code="28",
-                    description=f"Sloping top surface of slab, over 15 degrees ({slab.slope_degrees:.1f}°)",
-                    quantity=round(net_soffit_area, 3),
-                    unit="m2",
-                    storey=storey,
-                    observation_ids=[obs_id],
-                    basis=f"Slope {slab.slope_degrees:.1f}° > 15°: {net_soffit_area:.3f} m2",
+        if slab.slope_degrees > 15.0:
+            # Top surface contact area is calculated separately from soffit area.
+            # Downstand beams under the slab, sub-slab walls, and drop soffits do NOT interrupt
+            # the top surface and must NOT be deducted. Only qualifying large voids (> 5 m2)
+            # and columns passing through the slab are deducted.
+            top_deductions = total_large_void_ded + total_column_ded
+            net_top_area = total_gross - top_deductions
+            if net_top_area > 0:
+                if slab.count == 1:
+                    if top_deductions > 0:
+                        ded_parts = []
+                        if total_large_void_ded > 0:
+                            ded_parts.append(f"voids >5m2 {large_void_ded:.3f}")
+                        if total_column_ded > 0:
+                            ded_parts.append(f"columns {slab.column_deduction_m2:.3f}")
+                        ded_str = " - " + " - ".join(ded_parts)
+                        base_str = slope_basis_str or f"{single_gross:.3f}"
+                        basis = f"Slope {slab.slope_degrees:.1f}° > 15°: {base_str}{ded_str} = {net_top_area:.3f} m2"
+                    else:
+                        base_str = slope_basis_str or f"{single_gross:.3f} m2"
+                        basis = f"Slope {slab.slope_degrees:.1f}° > 15°: {base_str}"
+                else:
+                    basis = (
+                        f"{slab.count} x ({single_gross:.3f} - {top_deductions / slab.count:.3f}) m2 "
+                        f"(slope {slab.slope_degrees:.1f}°)"
+                    )
+
+                items.append(
+                    BoqItem(
+                        id=f"{KEY}:{obs_id}:sloping_top",
+                        element=KEY,
+                        section=SECTION,
+                        item_code="28",
+                        description=f"Sloping top surface of slab, over 15 degrees ({slab.slope_degrees:.1f}°)",
+                        quantity=round(net_top_area, 3),
+                        unit="m2",
+                        storey=storey,
+                        observation_ids=[obs_id],
+                        basis=basis,
+                    )
                 )
-            )
 
         # 6. Outer slab edges (NRM 2 Item 15)
-        nominal_perimeter = 2.0 * (slab.length_m + slab.width_m)
         if slab.exposed_edge_length_m is not None:
             exposed_edge_single = slab.exposed_edge_length_m
         else:
+            if slab.slope_degrees > 0:
+                cos_slope = math.cos(math.radians(slab.slope_degrees))
+                nominal_perimeter = 2.0 * (slab.length_m / cos_slope + slab.width_m)
+            else:
+                nominal_perimeter = 2.0 * (slab.length_m + slab.width_m)
             deductions_from_perimeter = slab.edge_beam_perimeter_m + slab.wall_perimeter_m
             exposed_edge_single = max(0.0, nominal_perimeter - deductions_from_perimeter)
 
@@ -387,6 +423,9 @@ def quantify(observed: list[Observed], frame: Frame) -> list[BoqItem]:
             total_step_len = slab.step_length_m * slab.count
             step_h = slab.step_height_m
             step_h_mm = int(round(step_h * 1000))
+            is_top = slab.step_location == "top"
+            item_code = "29" if is_top else "30"
+            location_str = "top surface" if is_top else "soffit"
 
             if step_h <= 0.500:
                 items.append(
@@ -394,8 +433,8 @@ def quantify(observed: list[Observed], frame: Frame) -> list[BoqItem]:
                         id=f"{KEY}:{obs_id}:step",
                         element=KEY,
                         section=SECTION,
-                        item_code="29",
-                        description=f"Step in slab soffit, {step_h_mm} high",
+                        item_code=item_code,
+                        description=f"Step in slab {location_str}, {step_h_mm} high",
                         quantity=round(total_step_len, 3),
                         unit="m",
                         storey=storey,
@@ -410,8 +449,8 @@ def quantify(observed: list[Observed], frame: Frame) -> list[BoqItem]:
                         id=f"{KEY}:{obs_id}:step",
                         element=KEY,
                         section=SECTION,
-                        item_code="30",
-                        description=f"Step in slab soffit, {step_h_mm} high (over 500 high)",
+                        item_code=item_code,
+                        description=f"Step in slab {location_str}, {step_h_mm} high (over 500 high)",
                         quantity=round(step_area, 3),
                         unit="m2",
                         storey=storey,
@@ -518,34 +557,59 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
             )
 
         # 3. Perimeter consistency
-        nominal_perimeter = 2.0 * (slab.length_m + slab.width_m)
         boundary_deductions = slab.edge_beam_perimeter_m + slab.wall_perimeter_m
-        if boundary_deductions > nominal_perimeter + 0.05:
-            issues.append(
-                Issue(
-                    code="perimeter_deduction_exceeded",
-                    message=(
-                        f"{slab.mark}: edge beam ({slab.edge_beam_perimeter_m:.2f} m) and wall perimeter "
-                        f"({slab.wall_perimeter_m:.2f} m) exceed slab perimeter ({nominal_perimeter:.2f} m)"
-                    ),
-                    severity="error",
-                    observation_ids=[obs_id],
-                )
-            )
-        elif slab.exposed_edge_length_m is not None:
-            if slab.exposed_edge_length_m + boundary_deductions > nominal_perimeter + 0.05:
+        if slab.gross_area_m2 is not None:
+            # Irregular slab: 2 * (length + width) is only a bounding box approximation.
+            # Do not raise a blocking error for irregular perimeters.
+            if slab.exposed_edge_length_m is None:
                 issues.append(
                     Issue(
-                        code="perimeter_breakdown_exceeded",
+                        code="irregular_perimeter_unspecified",
                         message=(
-                            f"{slab.mark}: sum of exposed edge ({slab.exposed_edge_length_m:.2f} m), edge beam "
-                            f"({slab.edge_beam_perimeter_m:.2f} m), and wall perimeter ({slab.wall_perimeter_m:.2f} m) "
-                            f"exceeds slab perimeter ({nominal_perimeter:.2f} m)"
+                            f"{slab.mark}: gross_area_m2 ({slab.gross_area_m2:.2f} m2) supplied for irregular slab, "
+                            f"but exposed_edge_length_m is not explicitly specified. Outer edge formwork derived from "
+                            f"bounding box dimensions. Specify 'exposed_edge_length_m' if outer edge is formed."
+                        ),
+                        severity="warning",
+                        observation_ids=[obs_id],
+                    )
+                )
+        else:
+            # Rectangular slab: account for slope expansion on perimeter
+            if slab.slope_degrees > 0:
+                cos_slope = math.cos(math.radians(slab.slope_degrees))
+                max_sloping_perimeter = 2.0 * (
+                    max(slab.length_m, slab.width_m) / cos_slope + min(slab.length_m, slab.width_m)
+                )
+            else:
+                max_sloping_perimeter = 2.0 * (slab.length_m + slab.width_m)
+
+            if boundary_deductions > max_sloping_perimeter + 0.05:
+                issues.append(
+                    Issue(
+                        code="perimeter_deduction_exceeded",
+                        message=(
+                            f"{slab.mark}: edge beam ({slab.edge_beam_perimeter_m:.2f} m) and wall perimeter "
+                            f"({slab.wall_perimeter_m:.2f} m) exceed slab perimeter ({max_sloping_perimeter:.2f} m)"
                         ),
                         severity="error",
                         observation_ids=[obs_id],
                     )
                 )
+            elif slab.exposed_edge_length_m is not None:
+                if slab.exposed_edge_length_m + boundary_deductions > max_sloping_perimeter + 0.05:
+                    issues.append(
+                        Issue(
+                            code="perimeter_breakdown_exceeded",
+                            message=(
+                                f"{slab.mark}: sum of exposed edge ({slab.exposed_edge_length_m:.2f} m), edge beam "
+                                f"({slab.edge_beam_perimeter_m:.2f} m), and wall "
+                                f"({slab.wall_perimeter_m:.2f} m) exceeds perimeter ({max_sloping_perimeter:.2f} m)"
+                            ),
+                            severity="error",
+                            observation_ids=[obs_id],
+                        )
+                    )
 
         # 4. Opening deduction rules & inconsistency checks
         if slab.voids_over_5m2_area_m2 > 0 and slab.voids_over_5m2_area_m2 <= 5.0:
@@ -561,9 +625,10 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
                 )
             )
 
-        if slab.opening_area_m2 > 0 and (
-            slab.voids_over_5m2_area_m2 + slab.voids_under_5m2_area_m2 > slab.opening_area_m2 + 0.05
-        ):
+        accounted_voids = slab.voids_over_5m2_area_m2 + slab.voids_under_5m2_area_m2
+
+        # Geometrically impossible breakdown: component voids exceed total opening area (BLOCKING ERROR)
+        if slab.opening_area_m2 > 0 and accounted_voids > slab.opening_area_m2 + 0.05:
             issues.append(
                 Issue(
                     code="opening_breakdown_mismatch",
@@ -572,25 +637,21 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
                         f"under 5 m2 ({slab.voids_under_5m2_area_m2:.2f} m2) exceeds total opening area "
                         f"({slab.opening_area_m2:.2f} m2)."
                     ),
-                    severity="warning",
+                    severity="error",
                     observation_ids=[obs_id],
                 )
             )
 
-        if (
-            slab.opening_area_m2 > 5.0
-            and slab.voids_over_5m2_area_m2 == 0
-            and slab.voids_under_5m2_area_m2 == 0
-            and slab.opening_count > 1
-        ):
+        # Incomplete breakdown: total opening area > 5 m2 across multiple openings, but breakdown is insufficient
+        if slab.opening_area_m2 > 5.0 and slab.opening_count > 1 and accounted_voids < slab.opening_area_m2 - 0.05:
             issues.append(
                 Issue(
                     code="opening_deduction_ambiguity",
                     message=(
                         f"{slab.mark}: combined opening area ({slab.opening_area_m2:.2f} m2) exceeds 5 m2 across "
-                        f"{slab.opening_count} openings, but area of individual qualifying openings > 5 m2 is "
-                        f"unspecified. No soffit deduction applied. Specify 'voids_over_5m2_area_m2' for openings "
-                        f"individually exceeding 5 m2 (NRM 2 item 13 note 6)."
+                        f"{slab.opening_count} openings, but accounted voids ({accounted_voids:.2f} m2) do not "
+                        f"fully account for total area. "
+                        f"Specify 'voids_over_5m2_area_m2' for all openings > 5 m2 (NRM 2 item 13 note 6)."
                     ),
                     severity="warning",
                     observation_ids=[obs_id],
@@ -633,6 +694,20 @@ def check(observed: list[Observed], items: list[BoqItem], frame: Frame) -> list[
                         f"gross slab area ({gross_area:.2f} m2)"
                     ),
                     severity="error",
+                    observation_ids=[obs_id],
+                )
+            )
+
+        if slab.drop_area_m2 > 0 and (slab.step_length_m == 0 or slab.step_height_m == 0):
+            issues.append(
+                Issue(
+                    code="drop_step_missing",
+                    message=(
+                        f"{slab.mark}: drop panel area ({slab.drop_area_m2:.2f} m2) recorded, but vertical step "
+                        f"dimension (len={slab.step_length_m:.2f} m, h={slab.step_height_m:.3f} m) missing. "
+                        f"Vertical drop faces require step formwork under NRM 2 Item 30."
+                    ),
+                    severity="warning",
                     observation_ids=[obs_id],
                 )
             )
