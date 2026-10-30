@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from ...modules.pre.frame import current_frame, frame_status, latest_frame
 from ...modules.pre.service import get_page, get_project, page_vectors, render_path
+from ...modules.takeoff.contracts import Geometry
 from ...modules.takeoff.observations import ObservationErrors, create_many
 from ...services.pdf import crop_png
 from ..deps import Conn, SettingsDep, require_runtime_token
@@ -18,6 +19,10 @@ router = APIRouter(prefix="/internal", tags=["internal"], dependencies=[Depends(
 class SubmitIn(BaseModel):
     frame_version: int
     observations: list[dict[str, Any]]
+    replace_scope: Geometry | None = None
+    replace_storeys: list[str] | None = None
+    no_elements_found: bool = False
+    reason: str | None = None
 
 
 @router.get("/projects/{project_id}/frame")
@@ -69,10 +74,28 @@ def vectors(
 @router.post("/projects/{project_id}/elements/{element}/observations")
 def submit_observations(project_id: str, element: str, body: SubmitIn, conn: Conn) -> dict[str, list[str]]:
     get_project(conn, project_id)
-    if current_frame(conn, project_id).version != body.frame_version:
+    frame = current_frame(conn, project_id)
+    if frame.version != body.frame_version:
         raise HTTPException(status_code=409, detail="The frame changed while the agent was working")
+    if body.replace_scope is not None and body.replace_scope.page_id not in frame.pages:
+        raise HTTPException(status_code=422, detail="replace_scope page is not in the project's frozen frame")
+    if body.replace_storeys and not set(body.replace_storeys).issubset(frame.storey_names()):
+        raise HTTPException(status_code=422, detail="replace_storeys must be storeys in the project's frozen frame")
+    if len(body.observations) == 0:
+        if body.no_elements_found and body.replace_scope is not None and body.replace_storeys:
+            create_many(
+                conn,
+                project_id,
+                element,
+                [],
+                "agent",
+                replace_scope=body.replace_scope,
+                allow_empty_replacement=True,
+                replace_storeys=set(body.replace_storeys),
+            )
+        return {"ids": []}
     try:
-        records = create_many(conn, project_id, element, body.observations, "agent")
+        records = create_many(conn, project_id, element, body.observations, "agent", replace_scope=body.replace_scope)
     except ObservationErrors as error:
         raise HTTPException(status_code=422, detail={"errors": error.errors}) from error
     return {"ids": [record.id for record in records]}

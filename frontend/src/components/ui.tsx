@@ -35,7 +35,7 @@ export function Button({
     <button
       type={type}
       disabled={disabled || loading}
-      className={`inline-flex shrink-0 items-center ${className.includes("justify-") ? "" : "justify-center"} whitespace-nowrap rounded border font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 disabled:pointer-events-none disabled:opacity-50 ${sizing} ${iconOnly ? (size === "sm" ? "w-7 px-0" : "w-8 px-0") : ""} ${BUTTON_VARIANTS[variant]} ${className}`}
+      className={`inline-flex shrink-0 items-center ${className.includes("justify-") ? "" : "justify-center"} whitespace-nowrap rounded border font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 ${sizing} ${iconOnly ? (size === "sm" ? "w-7 px-0" : "w-8 px-0") : ""} ${BUTTON_VARIANTS[variant]} ${className}`}
       {...props}
     >
       {shown && <ButtonIcon icon={shown} spin={loading} small={size === "sm"} />}

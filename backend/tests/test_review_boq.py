@@ -48,7 +48,34 @@ def test_errors_block_confirm(client, pad_project):
     response = confirm(client, project_id)
     assert response.status_code == 409
     assert response.json()["detail"] == "Fix errors before confirming"
-    assert review(client, project_id)["example_pad_footing"]["error_count"] == 1
+    assert review(client, project_id)["example_pad_footing"]["error_count"] == 2
+
+
+def test_retired_unsupported_observation_is_auditable_and_excluded_from_boq(client, pad_project):
+    project_id, _, _ = pad_project
+    created = client.post(
+        PAD.format(project_id=project_id) + "/observations",
+        json={
+            "storey": None,
+            "values": {"mark": "Unsupported legacy F9", "length_m": 1, "width_m": 1, "depth_m": 1},
+        },
+    ).json()
+    assert confirm(client, project_id).status_code == 409
+
+    retired = client.post(
+        PAD.format(project_id=project_id) + f"/observations/{created['id']}/retire",
+        json={"reason": "No source-page geometry or scoped agent evidence is available."},
+    )
+    assert retired.status_code == 200
+    assert retired.json()["lifecycle_status"] == "retired"
+    assert retired.json()["retirement_reason"].startswith("No source-page")
+
+    row = review(client, project_id)["example_pad_footing"]
+    assert row["error_count"] == 0
+    assert row["retired_observation_count"] == 1
+    assert confirm(client, project_id).status_code == 200
+    # The two verified pad observations are the only quantities included.
+    assert boq(client, project_id)[0]["quantity"] == 5.32
 
 
 def test_nothing_to_confirm(client, project_with_pages):
@@ -60,11 +87,15 @@ def test_nothing_to_confirm(client, project_with_pages):
 
 
 def test_edit_after_confirm_goes_stale_and_leaves_boq(client, pad_project):
-    project_id, _, ids = pad_project
+    project_id, page_id, ids = pad_project
     confirm(client, project_id)
     client.put(
         PAD.format(project_id=project_id) + f"/observations/{ids[0]}",
-        json={"storey": "Ground", "values": {"mark": "F1", "length_m": 2, "width_m": 1.2, "depth_m": 0.6, "count": 4}},
+        json={
+            "storey": "Ground",
+            "geometry": {"page_id": page_id, "bbox": [0, 0, 200, 120]},
+            "values": {"mark": "F1", "length_m": 2, "width_m": 1.2, "depth_m": 0.6, "count": 4},
+        },
     )
     assert review(client, project_id)["example_pad_footing"]["status"] == "stale"
     assert boq(client, project_id) == []
@@ -106,3 +137,31 @@ def test_pre_edit_without_refreeze_makes_confirmation_stale(client, pad_project)
     client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Ground", "level_m": 0.15}])
     assert review(client, project_id)["example_pad_footing"]["status"] == "stale"
     assert boq(client, project_id) == []
+
+
+def test_slab_formwork_errors_block_confirm_and_report_counts(client, pad_project):
+    project_id, _, _ = pad_project
+    resp = client.post(
+        f"/api/projects/{project_id}/elements/slab_formwork/observations",
+        json={
+            "storey": "Ground",
+            "values": {
+                "mark": "Bay B-F/1-2",
+                "length_m": 10.0,
+                "width_m": 4.0,
+                "thickness_m": 0.25,
+                "internal_edge_perimeter_m": 28.0,
+                "exposed_edge_length_m": 0.0,
+            },
+        },
+    )
+    assert resp.status_code == 200
+
+    rev = review(client, project_id)["slab_formwork"]
+    assert rev["status"] == "open"
+    assert rev["observation_count"] == 1
+    assert rev["error_count"] > 0
+
+    confirm_resp = client.post(f"/api/projects/{project_id}/elements/slab_formwork/confirm")
+    assert confirm_resp.status_code == 409
+    assert confirm_resp.json()["detail"] == "Fix errors before confirming"

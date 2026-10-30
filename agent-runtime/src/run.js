@@ -37,6 +37,7 @@ export async function runSession({
   readPrompt = readPromptFile,
 }) {
   const state = { accepted: null, failedSubmits: 0 };
+  let requestedSubmitAfterTextOnlyReply = false;
   const tools = new Map([
     [readProject.definition.name, readProject],
     [crop.definition.name, crop],
@@ -86,7 +87,21 @@ export async function runSession({
       }
 
       const calls = reply.content.filter((block) => block.type === "toolCall");
-      if (calls.length === 0) return { status: "failed", reason: "agent stopped without submitting" };
+      if (calls.length === 0) {
+        // Models occasionally describe a submission in prose without issuing the
+        // tool call. Give one explicit recovery turn; no observation is persisted
+        // unless submit_observations itself accepts it.
+        if (!requestedSubmitAfterTextOnlyReply && turn + 1 < maxTurns) {
+          requestedSubmitAfterTextOnlyReply = true;
+          context.messages.push({
+            role: "user",
+            content: [{ type: "text", text: "Call submit_observations now. Do not claim submission in prose." }],
+            timestamp: Date.now(),
+          });
+          continue;
+        }
+        return { status: "failed", reason: "agent stopped without submitting" };
+      }
 
       for (const toolCall of calls) {
         const tool = tools.get(toolCall.name);
@@ -104,7 +119,9 @@ export async function runSession({
         });
       }
 
-      if (state.accepted) return { status: "accepted", ids: state.accepted };
+      if (state.accepted) {
+        return { status: "accepted", ids: state.accepted, ...(state.reason ? { reason: state.reason } : {}) };
+      }
       if (state.failedSubmits >= MAX_FAILED_SUBMITS) {
         return { status: "failed", reason: "observations were rejected twice" };
       }

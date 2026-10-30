@@ -49,6 +49,15 @@ class ObservationRecord(BaseModel):
     geometry: Geometry | None
     values: dict[str, Any]
     created_at: str
+    source_page_id: str | None = None
+    provenance_status: Literal["verified", "unresolved"] = "unresolved"
+    provenance_evidence: str | None = None
+    lifecycle_status: Literal["active", "retired"] = "active"
+    retirement_reason: str | None = None
+    retired_at: str | None = None
+    # The exact box an agent run was asked to inspect. This is provenance, not
+    # measurement geometry, so a rerun can replace only the same target safely.
+    agent_scope: Geometry | None = None
 
 
 @dataclass(frozen=True)

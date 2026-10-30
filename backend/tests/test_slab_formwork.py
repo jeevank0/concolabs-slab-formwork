@@ -1,4 +1,5 @@
 import itertools
+import json
 import math
 
 import pytest
@@ -706,6 +707,7 @@ def test_irregular_slab_perimeter_warning_not_blocking_error(client, project_wit
         f"/api/projects/{project_id}/elements/{KEY}/observations",
         json={
             "storey": "Level 1",
+            "geometry": {"page_id": page_id, "bbox": [0, 0, 709, 591]},
             "values": {
                 "mark": "S_IRREG",
                 "length_m": 12.0,
@@ -966,6 +968,37 @@ def test_overlapping_bboxes_detected_as_duplicates():
 
     issues = check([obs_a, obs_b], quantify([obs_a, obs_b], FRAME), FRAME)
     assert any(i.code == "duplicate_mark" for i in issues)
+
+
+def test_partial_geometry_overlap_is_a_blocking_error():
+    left = obs(mark="Bay B-F/2-3", length_m=6.0, width_m=3.0, notes="Grid B-F / 2-3")
+    right = obs(mark="Alternate B-F/2-3", length_m=6.0, width_m=3.0, notes="Grid B-F / 2-3")
+    object.__setattr__(left.record, "source_page_id", "p1")
+    object.__setattr__(right.record, "source_page_id", "p1")
+    object.__setattr__(left.record, "geometry", Geometry(page_id="p1", bbox=(0, 0, 100, 100)))
+    object.__setattr__(right.record, "geometry", Geometry(page_id="p1", bbox=(50, 0, 150, 100)))
+    issues = check([left, right], quantify([left, right], FRAME), FRAME)
+    assert any(issue.code == "overlapping_slab_geometry" and issue.severity == "error" for issue in issues)
+
+
+def test_contained_geometry_overlap_is_a_blocking_error():
+    whole = obs(mark="Zone B-F/2-3", length_m=8.0, width_m=4.0, notes="Grid B-F / 2-3")
+    bay = obs(mark="Bay B-F/2-3", length_m=4.0, width_m=2.0, notes="Grid B-F / 2-3")
+    object.__setattr__(whole.record, "source_page_id", "p1")
+    object.__setattr__(bay.record, "source_page_id", "p1")
+    object.__setattr__(whole.record, "geometry", Geometry(page_id="p1", bbox=(0, 0, 200, 200)))
+    object.__setattr__(bay.record, "geometry", Geometry(page_id="p1", bbox=(50, 50, 150, 150)))
+    issues = check([whole, bay], quantify([whole, bay], FRAME), FRAME)
+    assert any(issue.code == "overlapping_slab_geometry" and issue.severity == "error" for issue in issues)
+
+
+def test_same_claim_without_geometry_is_blocked_as_unresolved():
+    first = obs(mark="Bay B-F/2-3", length_m=9.0, width_m=4.0, notes="Grid B-F / 2-3")
+    second = obs(mark="Central B-F/2-3", length_m=8.0, width_m=4.0, notes="Grid B-F / 2-3")
+    object.__setattr__(first.record, "source_page_id", "p1")
+    object.__setattr__(second.record, "source_page_id", "p1")
+    issues = check([first, second], quantify([first, second], FRAME), FRAME)
+    assert any(issue.code == "unresolved_slab_overlap" and issue.severity == "error" for issue in issues)
 
 
 # 34. REGRESSION TEST: Disjoint bounding boxes sharing a mark are not duplicates
@@ -1436,6 +1469,7 @@ def test_unverified_edge_basis_and_confirm_blocking(client, project_with_pages):
         f"/api/projects/{project_id}/elements/{KEY}/observations",
         json={
             "storey": "Ground",
+            "geometry": {"page_id": page_id, "bbox": [0, 0, 354, 177]},
             "values": {
                 "mark": "S1",
                 "length_m": 6.0,
@@ -1536,3 +1570,901 @@ def test_genuinely_duplicated_detection_boxes_flagged():
     observed = [obs1, obs2]
     issues = check(observed, quantify(observed, FRAME), FRAME)
     assert any(i.code == "duplicate_mark" and i.severity == "warning" for i in issues)
+
+
+# 54. REGRESSION TEST: Priority 1 - Whole-slab 8x6m alongside four 4x3m bays produces actionable warning
+def test_overlapping_whole_slab_and_bay_observations_produce_warning():
+    # Whole-slab manual observation: 8x6m = 48 m2
+    whole = obs(
+        storey="Ground",
+        mark="S1",
+        length_m=8.0,
+        width_m=6.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        notes="Grid-bounded slab 8m x 6m from General Notes",
+    )
+    object.__setattr__(whole.record, "source", "manual")
+
+    # Four 4x3m bay observations: 4 x 12m2 = 48 m2
+    b1 = obs(
+        storey="Ground",
+        mark="Bay A-B/2-3",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        notes="Grid-bounded bay; dimensions from General Notes",
+    )
+    b2 = obs(
+        storey="Ground",
+        mark="Bay B-C/2-3",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        opening_length_m=0.8,
+        opening_width_m=0.6,
+        opening_count=1,
+        notes="Upper-right grid-bounded bay; opening 800 x 600 mm",
+    )
+    b3 = obs(
+        storey="Ground",
+        mark="Bay A-B/1-2",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        notes="Grid-bounded bay; dimensions from General Notes",
+    )
+    b4 = obs(
+        storey="Ground",
+        mark="Bay B-C/1-2",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        notes="Grid-bounded bay; dimensions from General Notes",
+    )
+    for b in [b1, b2, b3, b4]:
+        object.__setattr__(b.record, "source", "agent")
+
+    observed = [whole, b1, b2, b3, b4]
+    items = quantify(observed, FRAME)
+    issues = check(observed, items, FRAME)
+
+    # Overlapping representation warning must be present
+    overlap_issue = next((i for i in issues if i.code == "overlapping_slab_representation"), None)
+    assert overlap_issue is not None
+    assert overlap_issue.severity == "warning"
+    assert set(overlap_issue.observation_ids) == {
+        whole.record.id,
+        b1.record.id,
+        b2.record.id,
+        b3.record.id,
+        b4.record.id,
+    }
+    assert "96.0 m²" in overlap_issue.message
+    assert "48.0 m²" in overlap_issue.message
+    assert "Remove either the whole-slab observation or the individual bay observations" in overlap_issue.message
+
+    # Ensure observations were not silently deleted or modified
+    assert len(observed) == 5
+    assert whole.data.length_m == 8.0 and whole.data.width_m == 6.0
+
+
+# 55. REGRESSION TEST: Priority 1 - Legitimate multi-region takeoffs preserved without false warnings
+def test_legitimate_multi_region_takeoffs_preserved():
+    # Scenario A: Two distinct slabs on the same storey with distinct marks and notes
+    s1 = obs(storey="Ground", mark="Slab A", length_m=8.0, width_m=6.0, notes="North building wing")
+    s2 = obs(storey="Ground", mark="Slab B", length_m=10.0, width_m=12.0, notes="South building wing")
+    issues_a = check([s1, s2], quantify([s1, s2], FRAME), FRAME)
+    assert not any(i.code == "overlapping_slab_representation" for i in issues_a)
+
+    # Scenario B: Slabs on different storeys
+    s_ground = obs(storey="Level 1", mark="S1", length_m=8.0, width_m=6.0)
+    b_roof = [
+        obs(storey="Roof", mark=f"Bay {i}", length_m=4.0, width_m=3.0) for i in range(4)
+    ]
+    issues_b = check([s_ground] + b_roof, quantify([s_ground] + b_roof, FRAME), FRAME)
+    assert not any(i.code == "overlapping_slab_representation" for i in issues_b)
+
+    # Scenario C: Eight 4x3m bays in two separate 2x2 grids without a macro whole slab
+    bays_8 = [
+        obs(storey="Ground", mark=f"Bay {i}", length_m=4.0, width_m=3.0) for i in range(8)
+    ]
+    issues_c = check(bays_8, quantify(bays_8, FRAME), FRAME)
+    assert not any(i.code == "overlapping_slab_representation" for i in issues_c)
+
+
+# 56. REGRESSION TEST: Priority 3 - Four 4x3m bays with 7m internal boundary per bay
+def test_four_4x3_bays_with_7m_internal_boundary_and_opening():
+    # Four 4.0 x 3.0 m bays with internal_edge_perimeter_m = 7.0 (4m + 3m shared edges)
+    # Bay B-C/2-3 has 800 x 600 opening (0.48 m2, 2.8 m perimeter)
+    b1 = obs(
+        storey="Ground",
+        mark="Bay A-B/2-3",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        internal_edge_perimeter_m=7.0,
+    )
+    b2 = obs(
+        storey="Ground",
+        mark="Bay B-C/2-3",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        internal_edge_perimeter_m=7.0,
+        opening_length_m=0.8,
+        opening_width_m=0.6,
+        opening_count=1,
+    )
+    b3 = obs(
+        storey="Ground",
+        mark="Bay A-B/1-2",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        internal_edge_perimeter_m=7.0,
+    )
+    b4 = obs(
+        storey="Ground",
+        mark="Bay B-C/1-2",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        propping_height_m=3.2,
+        internal_edge_perimeter_m=7.0,
+    )
+
+    observed = [b1, b2, b3, b4]
+    items = quantify(observed, FRAME)
+    issues = check(observed, items, FRAME)
+
+    # 1. Soffit contact area: 4 x (4.0 x 3.0) = 48.0 m2
+    soffit_items = [it for it in items if it.item_code == "16"]
+    total_soffit = sum(it.quantity for it in soffit_items)
+    assert total_soffit == pytest.approx(48.0)
+    assert soffit_items[0].description == "Slab soffit, up to 300 thick, propping over 3 m to 4.5 m"
+
+    # 2. Total exterior edge formwork: each bay has 14m - 7m = 7m exterior edge
+    # Across 4 bays: 4 x 7m = 28m total
+    edge_items = [it for it in items if it.id.endswith(":edge")]
+    total_edge = sum(it.quantity for it in edge_items)
+    assert total_edge == pytest.approx(28.0)
+    for edge in edge_items:
+        assert edge.unit == "m"
+        assert "(unverified boundaries)" not in edge.description
+        assert edge.description == "Edge of slab, 150 high"
+
+    # 3. Opening edge formwork: 2 x (0.8 + 0.6) = 2.8 m
+    opening_items = [it for it in items if it.id.endswith(":opening_edge")]
+    assert len(opening_items) == 1
+    assert opening_items[0].quantity == pytest.approx(2.8)
+    assert opening_items[0].unit == "m"
+    assert opening_items[0].description == "Edge of opening, 150 high"
+
+    # 4. Small void <= 5 m2 is NOT deducted from soffit
+    assert any(i.code == "small_void_not_deducted" for i in issues)
+
+    # 5. Zero unverified edge warnings!
+    assert not any(i.code == "panel_edge_unverified" for i in issues)
+
+    # 6. Zero overlapping representation warnings
+    assert not any(i.code == "overlapping_slab_representation" for i in issues)
+
+
+# 57. REGRESSION TEST: Exact real-PDF investigation failure case (03 Bedroom GA run)
+def test_real_pdf_investigation_unsupported_assumptions_caught():
+    # The exact observation submitted by the agent during the 03 Bedroom GA run:
+    # 35'-3" x 17'-2" grid spacing, +12'-8" derived from +13'-6" elevation, 31.953m internal edges, 0m exposed edge
+    obs_investigated = obs(
+        storey="Ground",
+        mark="Slab zone B-F / 1-2",
+        length_m=10.7442,
+        width_m=5.2324,
+        thickness_m=0.254,
+        propping_height_m=3.8608,
+        internal_edge_perimeter_m=31.9532,
+        exposed_edge_length_m=0.0,
+        notes=(
+            "Related first-floor arrangement: slab callout '+13'-6\" EL., 10\" Tk.'; "
+            "grid dimensions B-F = 35'-3\" and 1-2 = 17'-2\". "
+            "Clear soffit elevation derived directly from stated top elevation less stated thickness: +12'-8\". "
+            "Boundaries are shown as beams."
+        ),
+    )
+
+    items = quantify([obs_investigated], FRAME)
+    issues = check([obs_investigated], items, FRAME)
+    issue_codes = {i.code for i in issues}
+
+    # Verify BOQ produces soffit item
+    soffit_items = [it for it in items if it.item_code == "16"]
+    assert len(soffit_items) == 1
+    assert soffit_items[0].quantity == pytest.approx(56.218, abs=0.001)
+
+    # All 5 unsupported assumptions confirmed during investigation must be caught:
+    # 1. 100% internal boundaries on an isolated panel without adjacent panels
+    assert "isolated_panel_all_internal_edges" in issue_codes
+    # 2. Explicit zero exposed edge without edge beams or walls enclosing perimeter
+    assert "zero_exposed_edge_unsupported" in issue_codes
+    # 3. Notes state boundaries are beams, but edge_beam_perimeter_m is 0
+    assert "boundary_beam_misclassified" in issue_codes
+    # 4. Plan dimensions derived from grid spacing rather than physical slab outline
+    assert "grid_boundary_unverified" in issue_codes
+    # 5. Propping height derived from datum elevation without established base floor elevation
+    assert "propping_elevation_unverified" in issue_codes
+
+
+# 58. REGRESSION TEST: Unset propping height when supporting floor elevation is unknown
+def test_propping_height_unset_when_supporting_floor_unknown():
+    # When floor-to-floor supporting base is unknown, propping_height_m is left None
+    obs_unset_prop = obs(
+        storey="Ground",
+        mark="Slab 1",
+        length_m=6.0,
+        width_m=4.0,
+        thickness_m=0.20,
+        propping_height_m=None,
+    )
+
+    items = quantify([obs_unset_prop], FRAME)
+    issues = check([obs_unset_prop], items, FRAME)
+
+    soffit_items = [it for it in items if it.item_code == "16"]
+    assert len(soffit_items) == 1
+    assert soffit_items[0].description == "Slab soffit, up to 300 thick, propping height unverified"
+
+    # Must raise a clear review issue alerting QS that supporting floor elevation is not established
+    assert any(i.code == "propping_height_missing" for i in issues)
+    missing_prop_issue = next(i for i in issues if i.code == "propping_height_missing")
+    assert missing_prop_issue.severity == "warning"
+    assert "supporting floor/base elevation is not established" in missing_prop_issue.message.lower()
+
+
+# 59. REGRESSION TEST: Grid spacing note flags grid_boundary_unverified
+def test_grid_spacing_note_flags_unverified_boundary():
+    obs_grid = obs(
+        storey="Ground",
+        mark="Zone 1",
+        length_m=12.0,
+        width_m=6.0,
+        thickness_m=0.15,
+        propping_height_m=3.0,
+        notes="Bay size taken from grid dimensions A-C and 1-2",
+    )
+    issues = check([obs_grid], quantify([obs_grid], FRAME), FRAME)
+    assert any(i.code == "grid_boundary_unverified" for i in issues)
+
+
+# 60. REGRESSION TEST: Explicit zero exposed edge without edge beams or walls flags review issue
+def test_explicit_zero_exposed_edge_without_beams_or_walls_flags_review():
+    # Isolated panel with exposed_edge_length_m = 0.0 without edge beams or walls
+    obs_zero_edge = obs(
+        storey="Ground",
+        mark="Panel Isolated",
+        length_m=5.0,
+        width_m=3.0,
+        thickness_m=0.20,
+        propping_height_m=3.0,
+        exposed_edge_length_m=0.0,
+    )
+    issues = check([obs_zero_edge], quantify([obs_zero_edge], FRAME), FRAME)
+    assert any(i.code == "zero_exposed_edge_unsupported" for i in issues)
+
+
+# 61. REGRESSION TEST: Grid boundary unverified blocks review confirmation but allows draft saving and editing
+def test_grid_boundary_unverified_blocks_review_confirmation(client, project_with_pages):
+    project_id, pages = project_with_pages
+    page_id = pages[0]["id"]
+    client.put(f"/api/pages/{page_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Ground", "level_m": 0.0}])
+    client.post(f"/api/projects/{project_id}/frame/freeze")
+
+    # 1. Draft observation with grid spacing notes can be saved (HTTP 200)
+    resp = client.post(
+        f"/api/projects/{project_id}/elements/{KEY}/observations",
+        json={
+            "storey": "Ground",
+            "geometry": {"page_id": page_id, "bbox": [0, 0, 635, 309]},
+            "values": {
+                "mark": "Bay B-F/1-2",
+                "length_m": 10.744,
+                "width_m": 5.232,
+                "thickness_m": 0.254,
+                "propping_height_m": 3.5,
+                "exposed_edge_length_m": 10.0,
+                "notes": "Bay size from grid dimensions B-F and 1-2",
+            },
+        },
+    )
+    assert resp.status_code == 200
+    obs_id = resp.json()["id"]
+
+    # 2. Check flags grid_boundary_unverified as an ERROR
+    elem = client.get(f"/api/projects/{project_id}/elements/{KEY}").json()
+    assert any(i["code"] == "grid_boundary_unverified" and i["severity"] == "error" for i in elem["issues"])
+
+    # 3. Review confirmation is BLOCKED with HTTP 409
+    confirm_resp = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_resp.status_code == 409
+    assert confirm_resp.json()["detail"] == "Fix errors before confirming"
+
+    # 4. Draft can be edited to verify physical boundaries and beam deductions
+    put_resp = client.put(
+        f"/api/projects/{project_id}/elements/{KEY}/observations/{obs_id}",
+        json={
+            "storey": "Ground",
+            "geometry": {"page_id": page_id, "bbox": [0, 0, 635, 309]},
+            "values": {
+                "mark": "Bay B-F/1-2",
+                "length_m": 10.744,
+                "width_m": 5.232,
+                "thickness_m": 0.254,
+                "propping_height_m": 3.5,
+                "beam_deduction_m2": 3.5,
+                "exposed_edge_length_m": 10.0,
+                "notes": "Physical slab outline verified clear of edge beams; downstand beam deductions applied.",
+            },
+        },
+    )
+    assert put_resp.status_code == 200
+
+    # 5. Confirmation now SUCCEEDS
+    confirm_ok = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_ok.status_code == 200
+    assert confirm_ok.json()["status"] == "confirmed"
+
+
+# 62. REGRESSION TEST: Unsupported 100% internal perimeter across multiple panels blocks confirmation
+def test_unsupported_100_percent_internal_edges_on_multiple_panels(client, project_with_pages):
+    project_id, pages = project_with_pages
+    page_id = pages[0]["id"]
+    client.put(f"/api/pages/{page_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Ground", "level_m": 0.0}])
+    client.post(f"/api/projects/{project_id}/frame/freeze")
+
+    # 4 bay observations without geometry, each claiming 100% of perimeter is internal edges
+    bays = [
+        ("Bay B-F/1-2", 10.744, 5.232, 31.952),
+        ("Bay B-F/2-3", 10.744, 5.207, 31.902),
+        ("Bay B-F/4-5", 10.744, 5.232, 31.952),
+        ("Bay B-F/5-6", 10.744, 5.207, 31.902),
+    ]
+    for mark, length_m, width_m, internal_perim in bays:
+        resp = client.post(
+            f"/api/projects/{project_id}/elements/{KEY}/observations",
+            json={
+                "storey": "Ground",
+                "values": {
+                    "mark": mark,
+                    "length_m": length_m,
+                    "width_m": width_m,
+                    "thickness_m": 0.254,
+                    "propping_height_m": 3.5,
+                    "internal_edge_perimeter_m": internal_perim,
+                    "exposed_edge_length_m": 0.0,
+                    "notes": "Transfer floor slab bay",
+                },
+            },
+        )
+        assert resp.status_code == 200
+
+    # Must flag unsupported_internal_edges with severity error on each bay
+    elem = client.get(f"/api/projects/{project_id}/elements/{KEY}").json()
+    err_codes = {i["code"] for i in elem["issues"] if i["severity"] == "error"}
+    assert "unsupported_internal_edges" in err_codes
+
+    # Confirmation MUST be blocked
+    confirm_resp = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_resp.status_code == 409
+    assert confirm_resp.json()["detail"] == "Fix errors before confirming"
+
+
+# 63. REGRESSION TEST: Genuinely adjacent panels with partial internal seams are not falsely flagged
+def test_genuinely_adjacent_panels_in_grid_not_falsely_flagged():
+    # 4 bays in a 2x2 grid (6.0 x 3.0 m, perimeter 18m). Each corner bay has 9.0m internal seams (50%)
+    p1 = obs(mark="Bay 1", length_m=6.0, width_m=3.0, thickness_m=0.15, internal_edge_perimeter_m=9.0)
+    p2 = obs(mark="Bay 2", length_m=6.0, width_m=3.0, thickness_m=0.15, internal_edge_perimeter_m=9.0)
+    p3 = obs(mark="Bay 3", length_m=6.0, width_m=3.0, thickness_m=0.15, internal_edge_perimeter_m=9.0)
+    p4 = obs(mark="Bay 4", length_m=6.0, width_m=3.0, thickness_m=0.15, internal_edge_perimeter_m=9.0)
+    panels = [p1, p2, p3, p4]
+
+    items = quantify(panels, FRAME)
+    issues = check(panels, items, FRAME)
+
+    # Must NOT flag unsupported_internal_edges or isolated_panel_all_internal_edges
+    assert not any(i.code in ("unsupported_internal_edges", "isolated_panel_all_internal_edges") for i in issues)
+
+
+# 64. REGRESSION TEST: Beam boundary note inconsistent with structured fields blocks confirmation
+def test_beam_boundary_note_inconsistent_with_structured_fields_blocks_confirm(client, project_with_pages):
+    project_id, pages = project_with_pages
+    page_id = pages[0]["id"]
+    client.put(f"/api/pages/{page_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Ground", "level_m": 0.0}])
+    client.post(f"/api/projects/{project_id}/frame/freeze")
+
+    # Notes state bay bounded by beams, but edge_beam_perimeter_m is 0.0
+    resp = client.post(
+        f"/api/projects/{project_id}/elements/{KEY}/observations",
+        json={
+            "storey": "Ground",
+            "values": {
+                "mark": "Bay B-F/1-2",
+                "length_m": 10.744,
+                "width_m": 5.232,
+                "thickness_m": 0.254,
+                "edge_beam_perimeter_m": 0.0,
+                "exposed_edge_length_m": 10.0,
+                "notes": "Transfer-floor slab bay bounded by beams at grids B/F and 1/2.",
+            },
+        },
+    )
+    assert resp.status_code == 200
+
+    elem = client.get(f"/api/projects/{project_id}/elements/{KEY}").json()
+    assert any(i["code"] == "boundary_beam_misclassified" and i["severity"] == "error" for i in elem["issues"])
+
+    confirm_resp = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_resp.status_code == 409
+    assert confirm_resp.json()["detail"] == "Fix errors before confirming"
+
+
+# 65. REGRESSION TEST: Real-PDF Page 2 Transfer Floor full 5-bay case including central core bay
+def test_transfer_floor_page2_real_pdf_mock_case(client, project_with_pages):
+    project_id, pages = project_with_pages
+    page_id = pages[0]["id"]
+    client.put(f"/api/pages/{page_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Ground", "level_m": 0.0}])
+    client.post(f"/api/projects/{project_id}/frame/freeze")
+
+    # Page 2 has 5 bays: 4 outer living bays (10" slab) and 1 central core bay (8'-9" width with 6" and 8" slabs)
+    # Verified bay outlines clear of downstand transfer beams:
+    # Outer bays: clear 10.744 x 4.6 m, 10" (0.254 m), edge beam perimeter along outer faces
+    # Central bay: clear 10.744 x 2.4 m, distinct 6" (0.152 m) and 8" (0.203 m) slabs with stair opening
+    transfer_floor_bays = [
+        {
+            "mark": "Bay B-F/1-2 (Living East)",
+            "length_m": 10.744,
+            "width_m": 4.600,
+            "thickness_m": 0.254,
+            "propping_height_m": None,  # unverified propping height
+            "edge_beam_perimeter_m": 26.088,  # Grids B, F, 1 (10.744 + 10.744 + 4.600)
+            "internal_edge_perimeter_m": 4.600,  # Grid 2 seam with Bay 2-3
+            "exposed_edge_length_m": 0.0,
+            "notes": "Verified clear bay outline; supporting floor elevation pending architectural review.",
+        },
+        {
+            "mark": "Bay B-F/2-3 (Living Central-East)",
+            "length_m": 10.744,
+            "width_m": 4.600,
+            "thickness_m": 0.254,
+            "propping_height_m": None,
+            "edge_beam_perimeter_m": 21.488,  # Grids B, F (10.744 + 10.744)
+            "internal_edge_perimeter_m": 9.200,  # Grids 2, 3 seams (4.600 + 4.600)
+            "exposed_edge_length_m": 0.0,
+            "notes": "Verified clear bay outline; shared internal seams with bays 1-2 and 3-4.",
+        },
+        {
+            "mark": "Bay B-F/3-4 (Central Core Stair/Lift Bay)",
+            "length_m": 10.744,
+            "width_m": 2.400,  # 8'-9" grid clear span
+            "thickness_m": 0.152,  # 6" slab zone
+            "propping_height_m": None,
+            "opening_count": 1,
+            "opening_length_m": 2.0,
+            "opening_width_m": 1.5,
+            "opening_perimeter_m": 7.0,
+            "edge_beam_perimeter_m": 21.488,  # Grids B, F (10.744 + 10.744)
+            "internal_edge_perimeter_m": 4.800,  # Grids 3, 4 seams (2.400 + 2.400)
+            "exposed_edge_length_m": 0.0,
+            "notes": "Central bay between grids 3 and 4; 6-inch slab zone with stair opening; propping unverified.",
+        },
+        {
+            "mark": "Bay B-F/4-5 (Living Central-West)",
+            "length_m": 10.744,
+            "width_m": 4.600,
+            "thickness_m": 0.254,
+            "propping_height_m": None,
+            "edge_beam_perimeter_m": 21.488,  # Grids B, F (10.744 + 10.744)
+            "internal_edge_perimeter_m": 9.200,  # Grids 4, 5 seams (4.600 + 4.600)
+            "exposed_edge_length_m": 0.0,
+            "notes": "Verified clear bay outline; shared internal seams with bays 3-4 and 5-6.",
+        },
+        {
+            "mark": "Bay B-F/5-6 (Living West)",
+            "length_m": 10.744,
+            "width_m": 4.600,
+            "thickness_m": 0.254,
+            "propping_height_m": None,
+            "edge_beam_perimeter_m": 26.088,  # Grids B, F, 6 (10.744 + 10.744 + 4.600)
+            "internal_edge_perimeter_m": 4.600,  # Grid 5 seam with Bay 4-5
+            "exposed_edge_length_m": 0.0,
+            "notes": "Verified clear bay outline; supporting floor elevation pending architectural review.",
+        },
+    ]
+
+    for b in transfer_floor_bays:
+        resp = client.post(
+            f"/api/projects/{project_id}/elements/{KEY}/observations",
+            json={"storey": "Ground", "values": b},
+        )
+        assert resp.status_code == 200
+
+    elem = client.get(f"/api/projects/{project_id}/elements/{KEY}").json()
+    # Mock constants without page evidence must not be confirmed or included in the BOQ.
+    blocking_errors = [i for i in elem["issues"] if i["severity"] == "error"]
+    assert len(blocking_errors) == 5
+    assert {issue["code"] for issue in blocking_errors} == {"provenance_unverified"}
+
+    # Warnings for propping height missing alert the QS to verify supporting base floor
+    prop_warnings = [i for i in elem["issues"] if i["code"] == "propping_height_missing"]
+    assert len(prop_warnings) == 5
+
+    # Provenance errors block confirmation despite otherwise non-blocking warnings.
+    confirm_resp = client.post(f"/api/projects/{project_id}/elements/{KEY}/confirm")
+    assert confirm_resp.status_code == 409
+
+    # BOQ excludes unproven observations.
+    boq = client.get(f"/api/projects/{project_id}/boq").json()
+    assert boq == []
+
+
+# 66. REGRESSION TEST: Reproduce exact 4-to-11 duplicate issue and verify clean replacement
+def test_reproduce_exact_4_to_11_duplicate_issue_and_prevent_accumulation(client, project_with_pages, conn):
+    project_id, pages = project_with_pages
+    page0_id = pages[0]["id"]
+    page1_id = pages[1]["id"]  # Page index 1 = Transfer Floor
+    client.put(f"/api/pages/{page0_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/pages/{page1_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Ground", "level_m": 0.0}])
+    client.post(f"/api/projects/{project_id}/frame/freeze")
+
+    # Step 1: Simulate the first agent run on Page 1 before source_page_id tracking
+    # (legacy records: source_page_id = NULL)
+    run1_bays = [
+        ("Bay B-F/1-2", 10.744, 5.232, 0.254, 31.952, "Transfer-floor slab bay bounded by beams at grids B/F and 1/2."),
+        ("Bay B-F/2-3", 10.744, 5.207, 0.254, 31.902, "Transfer-floor slab bay bounded by beams at grids B/F and 2/3."),
+        ("Bay B-F/4-5", 10.744, 5.232, 0.254, 31.952, "Transfer-floor slab bay bounded by beams at grids B/F and 4/5."),
+        ("Bay B-F/5-6", 10.744, 5.207, 0.254, 31.902, "Transfer-floor slab bay bounded by beams at grids B/F and 5/6."),
+    ]
+    for idx, (mark, l_val, w_val, th_val, perim, notes) in enumerate(run1_bays):
+        conn.execute(
+            "INSERT INTO observations "
+            "(id, project_id, element, frame_version, storey, source, geometry_json, "
+            "values_json, created_at, source_page_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, '2026-10-29T04:30:30Z', NULL)",
+            (
+                f"run1_obs_{idx}",
+                project_id,
+                KEY,
+                1,
+                "Ground",
+                "agent",
+                json.dumps(
+                    {
+                        "mark": mark,
+                        "length_m": l_val,
+                        "width_m": w_val,
+                        "thickness_m": th_val,
+                        "internal_edge_perimeter_m": perim,
+                        "exposed_edge_length_m": 0.0,
+                        "notes": notes,
+                    }
+                ),
+            ),
+        )
+    conn.commit()
+
+    # Verify 4 initial observations exist (56.218 + 55.945 + 56.218 + 55.945 = 224.327 m2)
+    elem_before = client.get(f"/api/projects/{project_id}/elements/{KEY}").json()
+    assert len(elem_before["observations"]) == 4
+
+    # Step 2: Trigger database migration on startup (init_db)
+    from app.db import init_db
+
+    init_db(conn)
+
+    # Step 3: Run the second agent run on Page 1 (Transfer Floor) with 7 new observations and changed marks
+    scope = {"page_id": page1_id, "bbox": [0.0, 0.0, 3509.0, 2482.0]}
+    run2_observations = [
+        {
+            "values": {
+                "mark": "Central slab zone B-F / 1-2",
+                "length_m": 10.744,
+                "width_m": 5.232,
+                "thickness_m": 0.2032,
+            }
+        },
+        {"values": {"mark": "Central slab zone B-F / 2-3", "length_m": 10.744, "width_m": 5.207, "thickness_m": 0.254}},
+        {"values": {"mark": "West slab zone A-B / 2-3", "length_m": 6.706, "width_m": 5.207, "thickness_m": 0.254}},
+        {"values": {"mark": "East slab zone F-G / 2-3", "length_m": 6.706, "width_m": 5.207, "thickness_m": 0.254}},
+        {"values": {"mark": "West slab zone A-B / 4-5", "length_m": 6.706, "width_m": 5.232, "thickness_m": 0.254}},
+        {"values": {"mark": "Central slab zone B-F / 4-5", "length_m": 10.744, "width_m": 5.232, "thickness_m": 0.254}},
+        {"values": {"mark": "East slab zone F-G / 4-5", "length_m": 6.706, "width_m": 5.232, "thickness_m": 0.254}},
+    ]
+    resp = client.post(
+        f"/internal/projects/{project_id}/elements/{KEY}/observations",
+        headers={"Authorization": "Bearer test-token"},
+        json={
+            "frame_version": 1,
+            "observations": run2_observations,
+            "replace_scope": scope,
+        },
+    )
+    assert resp.status_code == 200
+    assert len(resp.json()["ids"]) == 7
+
+    # Step 4: Legacy records without page evidence are preserved, not guessed/deleted.
+    elem_after = client.get(f"/api/projects/{project_id}/elements/{KEY}").json()
+    assert len(elem_after["observations"]) == 11
+    marks_after = {o["values"]["mark"] for o in elem_after["observations"]}
+    assert "Bay B-F/1-2" in marks_after
+    assert "Bay B-F/2-3" in marks_after
+    assert "Central slab zone B-F / 1-2" in marks_after
+    assert "Central slab zone B-F / 2-3" in marks_after
+    assert any(issue["code"] == "provenance_unverified" for issue in elem_after["issues"])
+
+    # Quantities remain visible for correction, but Review blocks them pending source evidence.
+    soffit_total = sum(item["quantity"] for item in elem_after["items"] if item["item_code"] == "16")
+    assert soffit_total == pytest.approx(532.713, abs=0.5)
+
+    # Step 5: A third agent run replaces its 7 scoped observations, preserving 4 unresolved legacy records.
+    run3_observations = [
+        {"values": {"mark": "Bay 1-2 Final", "length_m": 10.744, "width_m": 4.6, "thickness_m": 0.254}},
+        {"values": {"mark": "Bay 2-3 Final", "length_m": 10.744, "width_m": 4.6, "thickness_m": 0.254}},
+        {"values": {"mark": "Bay 3-4 Final", "length_m": 10.744, "width_m": 2.4, "thickness_m": 0.152}},
+        {"values": {"mark": "Bay 4-5 Final", "length_m": 10.744, "width_m": 4.6, "thickness_m": 0.254}},
+        {"values": {"mark": "Bay 5-6 Final", "length_m": 10.744, "width_m": 4.6, "thickness_m": 0.254}},
+    ]
+    resp3 = client.post(
+        f"/internal/projects/{project_id}/elements/{KEY}/observations",
+        headers={"Authorization": "Bearer test-token"},
+        json={
+            "frame_version": 1,
+            "observations": run3_observations,
+            "replace_scope": scope,
+        },
+    )
+    assert resp3.status_code == 200
+    assert len(resp3.json()["ids"]) == 5
+
+    elem_final = client.get(f"/api/projects/{project_id}/elements/{KEY}").json()
+    assert len(elem_final["observations"]) == 9
+    marks_final = {o["values"]["mark"] for o in elem_final["observations"]}
+    assert {
+        "Bay 1-2 Final",
+        "Bay 2-3 Final",
+        "Bay 3-4 Final",
+        "Bay 4-5 Final",
+        "Bay 5-6 Final",
+    }.issubset(marks_final)
+
+
+# 73. REGRESSION TEST: Exact live marks 'Bay B-F/1-2' and 'Bay B-F/5-6' are not duplicate bays
+def test_exact_live_marks_bay_bf_1_2_and_5_6_not_duplicate():
+    """Bay B-F/1-2 and Bay B-F/5-6 span different Y grids (1-2 vs 5-6).
+
+    Must NOT be classified as the same physical bay or raise overlapping_bay_reference.
+    """
+    obs1 = obs(
+        storey="Ground",
+        mark="Bay B-F/1-2",
+        length_m=9.9314,
+        width_m=4.445,
+        thickness_m=0.254,
+        propping_height_m=None,
+        notes=(
+            "Central rectangular 10 in slab zone, +13 ft 6 in EL. "
+            "Dimensions calculated to faces of the explicitly labelled perimeter beams: "
+            "B-F grid 35 ft 3 in less two 32 in beams; 1-2 grid 17 ft 2 in less "
+            "B-30 in x 32 in and B-32 in x 32 in beams."
+        ),
+    )
+    obs4 = obs(
+        storey="Ground",
+        mark="Bay B-F/5-6",
+        length_m=9.9314,
+        width_m=4.4196,
+        thickness_m=0.254,
+        propping_height_m=None,
+        notes=(
+            "Central rectangular 10 in slab zone, +13 ft 6 in EL. "
+            "Dimensions calculated to faces of the explicitly labelled perimeter beams: "
+            "B-F grid 35 ft 3 in less two 32 in beams; 5-6 grid 17 ft 1 in less "
+            "B-32 in x 32 in and B-30 in x 32 in beams."
+        ),
+    )
+
+    observed = [obs1, obs4]
+    items = quantify(observed, FRAME)
+    issues = check(observed, items, FRAME)
+
+    # Must NOT report overlapping_bay_reference
+    overlap_issues = [i for i in issues if i.code == "overlapping_bay_reference"]
+    assert len(overlap_issues) == 0
+
+    # Both bays quantified into BOQ
+    soffit_items = [it for it in items if it.item_code == "16"]
+    assert len(soffit_items) == 2
+    assert soffit_items[0].quantity == pytest.approx(44.145, abs=0.01)
+    assert soffit_items[1].quantity == pytest.approx(43.893, abs=0.01)
+
+
+# 74. REGRESSION TEST: Adjacent bays sharing grid lines are not duplicate bays
+def test_adjacent_bays_sharing_grid_lines_not_duplicates():
+    """Adjacent bays sharing a grid line (Grid 2 or Grid B) are distinct panels and do not double count."""
+    # Bay B-F/1-2 and Bay B-F/2-3 share Grid line 2
+    o_1_2 = obs(
+        storey="Ground",
+        mark="Bay B-F/1-2",
+        length_m=9.9314,
+        width_m=4.445,
+        thickness_m=0.254,
+        notes="Grid B-F / 1-2",
+    )
+    o_2_3 = obs(
+        storey="Ground",
+        mark="Bay B-F/2-3",
+        length_m=9.9314,
+        width_m=4.3942,
+        thickness_m=0.254,
+        notes="Grid B-F / 2-3",
+    )
+
+    issues1 = check([o_1_2, o_2_3], quantify([o_1_2, o_2_3], FRAME), FRAME)
+    assert not any(i.code == "overlapping_bay_reference" for i in issues1)
+
+    # Bay A-B/1-2 and Bay B-C/1-2 share Grid line B
+    o_ab = obs(
+        storey="Ground",
+        mark="Bay A-B/1-2",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        notes="Grids A-B / 1-2",
+    )
+    o_bc = obs(
+        storey="Ground",
+        mark="Bay B-C/1-2",
+        length_m=6.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        notes="Grids B-C / 1-2",
+    )
+
+    issues2 = check([o_ab, o_bc], quantify([o_ab, o_bc], FRAME), FRAME)
+    assert not any(i.code == "overlapping_bay_reference" for i in issues2)
+
+
+# 75. REGRESSION TEST: Genuine duplicate bays and contained bay spans are caught
+def test_genuine_duplicate_and_contained_bays_detected():
+    """Genuine duplicates sharing 2D grid spans or contained within larger bay envelopes emit warnings."""
+    # 1. Identical 2D grid span under different mark names
+    o1 = obs(
+        storey="Ground",
+        mark="Bay B-F/1-2",
+        length_m=10.7,
+        width_m=5.2,
+        thickness_m=0.254,
+        notes="Grid B-F / 1-2",
+    )
+    o2 = obs(
+        storey="Ground",
+        mark="Central slab zone B-F / 1-2",
+        length_m=10.7,
+        width_m=5.2,
+        thickness_m=0.254,
+        notes="Grid B-F / 1-2",
+    )
+    issues1 = check([o1, o2], quantify([o1, o2], FRAME), FRAME)
+    assert any(i.code == "overlapping_bay_reference" for i in issues1)
+
+    # 2. Contained 2D grid span (B-F / 1-2 inside multi-bay envelope B-F / 1-6)
+    o_multi = obs(
+        storey="Ground",
+        mark="Zone B-F / 1-6",
+        length_m=10.7,
+        width_m=30.0,
+        thickness_m=0.254,
+        notes="Grids B-F / 1-6",
+    )
+    issues2 = check([o1, o_multi], quantify([o1, o_multi], FRAME), FRAME)
+    assert any(i.code == "overlapping_bay_reference" for i in issues2)
+
+    # 3. Numbered bays: Bay 1 vs Bay 1 (duplicate) vs Bay 2 (distinct)
+    ob1 = obs(storey="Ground", mark="Bay 1", length_m=4.0, width_m=3.0, thickness_m=0.15)
+    ob1_dup = obs(
+        storey="Ground",
+        mark="Bay 1 (re-observed)",
+        length_m=4.0,
+        width_m=3.0,
+        thickness_m=0.15,
+        notes="Bay 1",
+    )
+    ob2 = obs(storey="Ground", mark="Bay 2", length_m=4.0, width_m=3.0, thickness_m=0.15)
+
+    issues_dup = check([ob1, ob1_dup], quantify([ob1, ob1_dup], FRAME), FRAME)
+    assert any(i.code == "overlapping_bay_reference" for i in issues_dup)
+
+    issues_distinct = check([ob1, ob2], quantify([ob1, ob2], FRAME), FRAME)
+    assert not any(i.code == "overlapping_bay_reference" for i in issues_distinct)
+
+
+# 76. REGRESSION TEST: Perimeter classification for internal bays, external bays, edge beams, and unknown boundaries
+def test_perimeter_classification_comprehensive():
+    """Validates internal bays, external bays, edge beams, walls, and unverified boundary reporting."""
+    # A) External bay (Grid 1 exterior) with 100% internal edges -> unsupported_internal_edges error
+    ext_obs = obs(
+        storey="Ground",
+        mark="Bay B-F/1-2",
+        length_m=9.9314,
+        width_m=4.445,
+        thickness_m=0.254,
+        internal_edge_perimeter_m=28.7528,  # 100% nominal perimeter
+        exposed_edge_length_m=0.0,
+        notes="Grid B-F / 1-2",
+    )
+    issues_ext = check([ext_obs], quantify([ext_obs], FRAME), FRAME)
+    err_codes = {i.code for i in issues_ext if i.severity == "error"}
+    assert "isolated_panel_all_internal_edges" in err_codes or "unsupported_internal_edges" in err_codes
+
+    # B) External bay with verified edge beam on Grid 1 (9.931m) and internal edges on 3 sides (18.822m)
+    # 9.931 + 18.822 = 28.753m (100% perimeter accounted for) -> exposed_edge_length_m: 0.0 is valid!
+    ext_verified = obs(
+        storey="Ground",
+        mark="Bay B-F/1-2 Verified",
+        length_m=9.9314,
+        width_m=4.445,
+        thickness_m=0.254,
+        edge_beam_perimeter_m=9.9314,
+        internal_edge_perimeter_m=18.8214,
+        exposed_edge_length_m=0.0,
+        notes="Grid B-F / 1-2 with edge beam on Grid 1",
+    )
+    issues_ext_v = check([ext_verified], quantify([ext_verified], FRAME), FRAME)
+    assert not any(i.code == "unsupported_internal_edges" for i in issues_ext_v)
+    assert not any(i.code == "zero_exposed_edge_unsupported" for i in issues_ext_v)
+
+    # C) Unknown boundaries (exposed_edge_length_m is None):
+    # Unclassified remainder is derived as unverified edge formwork with (unverified boundaries)
+    obs_unknown = obs(
+        storey="Ground",
+        mark="Bay B-F/1-2 Unknown Edges",
+        length_m=9.9314,
+        width_m=4.445,
+        thickness_m=0.254,
+        exposed_edge_length_m=None,
+        notes="Boundaries unverified from structural plan",
+    )
+    items_unknown = quantify([obs_unknown], FRAME)
+    issues_unknown = check([obs_unknown], items_unknown, FRAME)
+
+    edge_items = [it for it in items_unknown if it.id.endswith(":edge")]
+    assert len(edge_items) == 1
+    assert "(unverified boundaries)" in edge_items[0].description
+    assert edge_items[0].quantity == pytest.approx(28.753, abs=0.01)
+    assert any(i.code == "panel_edge_unverified" for i in issues_unknown)
+    # Crucial: panel_edge_unverified is a warning, NOT a blocking error!
+    assert not any(i.severity == "error" for i in issues_unknown)
+
+    # D) Internal bay verified to be enclosed on all 4 sides in a 3x3 multi-bay grid
+    # Grid: X: A-B, B-C, C-D; Y: 1-2, 2-3, 3-4. Bay B-C / 2-3 is an interior bay.
+    all_grid_obs = [
+        obs(storey="Ground", mark=f"Bay {x}/{y}", length_m=4.0, width_m=3.0, thickness_m=0.15,
+            notes=f"Grids {x} / {y}",
+            internal_edge_perimeter_m=14.0 if (x == "B-C" and y == "2-3") else 7.0)
+        for x in ["A-B", "B-C", "C-D"]
+        for y in ["1-2", "2-3", "3-4"]
+    ]
+    int_bay = next(o for o in all_grid_obs if "B-C/2-3" in o.data.mark)
+    issues_grid = check(all_grid_obs, quantify(all_grid_obs, FRAME), FRAME)
+    int_bay_issues = [i for i in issues_grid if int_bay.record.id in i.observation_ids]
+    # Interior bay enclosed on all sides must NOT raise unsupported_internal_edges
+    assert not any(i.code == "unsupported_internal_edges" for i in int_bay_issues)

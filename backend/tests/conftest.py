@@ -36,7 +36,10 @@ PAD = "/api/projects/{project_id}/elements/example_pad_footing"
 
 
 def add_footing(client, project_id, **values):
+    geometry = values.pop("geometry", None)
     body = {"storey": values.pop("storey", "Ground"), "values": values}
+    if geometry is not None:
+        body["geometry"] = geometry
     return client.post(PAD.format(project_id=project_id) + "/observations", json=body)
 
 
@@ -49,12 +52,30 @@ def pad_project(client, project_with_pages):
     """
     project_id, pages = project_with_pages
     page_id = pages[0]["id"]
-    client.put(f"/api/pages/{page_id}/scale", json={"method": "ratio", "denominator": 100})
+    client.put(f"/api/pages/{page_id}/scale", json={"method": "points", "p1": [0, 0], "p2": [100, 0], "distance_m": 1})
     client.put(f"/api/projects/{project_id}/storeys", json=[{"name": "Ground", "level_m": 0}])
     client.post(f"/api/projects/{project_id}/frame/freeze")
     ids = [
-        add_footing(client, project_id, mark="F1", length_m=1.5, width_m=1.2, depth_m=0.6, count=4).json()["id"],
-        add_footing(client, project_id, mark="F2", length_m=1.0, width_m=1.0, depth_m=0.5, count=2).json()["id"],
+        add_footing(
+            client,
+            project_id,
+            mark="F1",
+            length_m=1.5,
+            width_m=1.2,
+            depth_m=0.6,
+            count=4,
+            geometry={"page_id": page_id, "bbox": [0, 0, 150, 120]},
+        ).json()["id"],
+        add_footing(
+            client,
+            project_id,
+            mark="F2",
+            length_m=1.0,
+            width_m=1.0,
+            depth_m=0.5,
+            count=2,
+            geometry={"page_id": page_id, "bbox": [200, 0, 300, 100]},
+        ).json()["id"],
     ]
     return project_id, page_id, ids
 

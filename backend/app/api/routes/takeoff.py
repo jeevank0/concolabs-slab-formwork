@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Response
+from pydantic import BaseModel
 
 from ...modules.pre.service import get_project
 from ...modules.takeoff import observations, registry
@@ -41,3 +42,15 @@ def delete_observation(project_id: str, element: str, observation_id: str, conn:
     get_project(conn, project_id)
     observations.delete(conn, project_id, element, observation_id)
     return Response(status_code=204)
+
+
+class RetireObservationIn(BaseModel):
+    reason: str
+
+
+@router.post(f"{BASE}/observations/{{observation_id}}/retire", response_model=ObservationRecord)
+def retire_observation(
+    project_id: str, element: str, observation_id: str, body: RetireObservationIn, conn: Conn
+) -> ObservationRecord:
+    get_project(conn, project_id)
+    return observations.retire(conn, project_id, element, observation_id, body.reason)

@@ -9,20 +9,30 @@ export const definition = {
     "schedule cells), rectangles from the drawing's vector paths, and the PDF layer names. Coordinates are render " +
     "pixels (150 DPI), origin top left. Leave out the box to read the whole page.",
   parameters: Type.Object({
-    page_id: Type.String(),
+    page_id: Type.Optional(Type.String()),
     x0: Type.Optional(Type.Number()),
     y0: Type.Optional(Type.Number()),
     x1: Type.Optional(Type.Number()),
     y1: Type.Optional(Type.Number()),
+    bbox: Type.Optional(Type.Array(Type.Number(), { minItems: 4, maxItems: 4 })),
   }),
 };
 
 const round = (values) => values.map((value) => Math.round(value));
 
-export async function run({ page_id: pageId, x0, y0, x1, y1 }, { backend }) {
-  const bbox = [x0, y0, x1, y1].every((value) => typeof value === "number") ? [x0, y0, x1, y1] : null;
+export async function run({ page_id: pageId, x0, y0, x1, y1, bbox }, { backend, request }) {
+  const targetPageId = pageId || request?.page_id;
+  if (!targetPageId) {
+    return { content: [{ type: "text", text: "Could not read vectors: page_id is required" }], isError: true };
+  }
+  let targetBox = null;
+  if ([x0, y0, x1, y1].every((value) => typeof value === "number")) {
+    targetBox = [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)];
+  } else if (Array.isArray(bbox) && bbox.length === 4 && bbox.every((v) => typeof v === "number")) {
+    targetBox = [Math.min(bbox[0], bbox[2]), Math.min(bbox[1], bbox[3]), Math.max(bbox[0], bbox[2]), Math.max(bbox[1], bbox[3])];
+  }
   try {
-    const vectors = await backend.vectors(pageId, bbox);
+    const vectors = await backend.vectors(targetPageId, targetBox);
     const rectangles = vectors.paths
       .filter((path) => path.kind === "rect")
       .slice(0, MAX_ITEMS)

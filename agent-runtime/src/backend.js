@@ -37,11 +37,24 @@ export function createBackendClient({ baseUrl, token, fetch = globalThis.fetch }
     },
 
     /** Returns { ok: true, ids } or { ok: false, errors } when the backend rejects the observations. */
-    async submitObservations(projectId, element, frameVersion, observations) {
+    async submitObservations(projectId, element, frameVersion, observations, target = null, noElementsFound = false, reason = null, replaceStoreys = null) {
+      const payload = { frame_version: frameVersion, observations };
+      if (noElementsFound) {
+        payload.no_elements_found = true;
+      }
+      if (reason) {
+        payload.reason = reason;
+      }
+      if (replaceStoreys?.length) {
+        payload.replace_storeys = replaceStoreys;
+      }
+      if (target && target.page_id && target.bbox) {
+        payload.replace_scope = { page_id: target.page_id, bbox: target.bbox };
+      }
       const response = await fetch(`${baseUrl}/internal/projects/${projectId}/elements/${element}/observations`, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ frame_version: frameVersion, observations }),
+        body: JSON.stringify(payload),
       });
       if (response.ok) return { ok: true, ids: (await response.json()).ids };
       if (response.status === 422 || response.status === 409) {

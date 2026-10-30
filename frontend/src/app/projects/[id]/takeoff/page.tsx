@@ -3,8 +3,8 @@
 import { useMutation } from "@tanstack/react-query";
 import { Bot, Check, ListPlus, MousePointerSquareDashed, Pencil, Plus, Trash2, User, X } from "lucide-react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useState } from "react";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 
 import { useAgentStatus } from "@/components/AgentBadge";
 import { AgentRunPanel } from "@/components/AgentRunPanel";
@@ -32,8 +32,12 @@ function boxSize(page: Page | undefined, bbox: BBox): string {
   return `${m(w)} x ${m(h)} m`;
 }
 
-export default function TakeoffPage() {
+function TakeoffContent() {
   const { id } = useParams<{ id: string }>();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const queryElement = searchParams.get("element");
+
   const elements = useElements();
   const pages = usePages(id);
   const storeys = useStoreys(id);
@@ -41,14 +45,15 @@ export default function TakeoffPage() {
   const refresh = useRefreshProject(id);
   const agentStatus = useAgentStatus();
 
-  const [elementKey, setElementKey] = useState<string>();
+  const [selectedKey, setSelectedKey] = useState<string>();
   const [pageId, setPageId] = useState<string>();
   const [draftBox, setDraftBox] = useState<BBox | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [agentRunId, setAgentRunId] = useState<string | null>(null);
   const [selectedObs, setSelectedObs] = useState<string | null>(null);
 
-  const spec = elements.data?.find((e) => e.key === elementKey) ?? elements.data?.[0];
+  const activeKey = queryElement ?? selectedKey;
+  const spec = elements.data?.find((e) => e.key === activeKey) ?? elements.data?.[0];
   const page = pages.data?.find((p) => p.id === pageId) ?? pages.data?.[0];
   const pageIndex = pages.data?.findIndex((p) => p.id === page?.id) ?? -1;
   const result = useElementResult(id, spec?.key);
@@ -250,8 +255,10 @@ export default function TakeoffPage() {
               className="input w-64"
               value={spec.key}
               onChange={(e) => {
-                setElementKey(e.target.value);
+                const nextKey = e.target.value;
+                setSelectedKey(nextKey);
                 resetDraft();
+                router.replace(`/projects/${id}/takeoff?element=${encodeURIComponent(nextKey)}`);
               }}
             >
               {elements.data?.map((e) => (
@@ -427,5 +434,19 @@ export default function TakeoffPage() {
         <ItemsTable items={result.data?.items ?? []} />
       </Panel>
     </>
+  );
+}
+
+export default function TakeoffPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="py-10 text-center">
+          <Spinner label="Loading" />
+        </div>
+      }
+    >
+      <TakeoffContent />
+    </Suspense>
   );
 }

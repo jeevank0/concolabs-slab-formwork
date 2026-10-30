@@ -38,6 +38,17 @@
     }
   },
   "properties": {
+    "agent_scope": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Geometry"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "created_at": {
       "title": "Created At",
       "type": "string"
@@ -64,9 +75,63 @@
       "title": "Id",
       "type": "string"
     },
+    "lifecycle_status": {
+      "default": "active",
+      "enum": [
+        "active",
+        "retired"
+      ],
+      "title": "Lifecycle Status",
+      "type": "string"
+    },
     "project_id": {
       "title": "Project Id",
       "type": "string"
+    },
+    "provenance_evidence": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Provenance Evidence"
+    },
+    "provenance_status": {
+      "default": "unresolved",
+      "enum": [
+        "verified",
+        "unresolved"
+      ],
+      "title": "Provenance Status",
+      "type": "string"
+    },
+    "retired_at": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Retired At"
+    },
+    "retirement_reason": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Retirement Reason"
     },
     "source": {
       "enum": [
@@ -75,6 +140,18 @@
       ],
       "title": "Source",
       "type": "string"
+    },
+    "source_page_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Source Page Id"
     },
     "storey": {
       "anyOf": [

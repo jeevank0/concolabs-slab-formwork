@@ -1,22 +1,8 @@
-# BOQ Task Core
+# Concolabs BOQ Task 2 — Slab Formwork Takeoff
 
-A small bill of quantities (BOQ) app. You upload construction drawings, read elements off them by hand or with an AI agent, review the results, and get a BOQ.
+This submission extends the BOQ application with a safety-first slab-formwork element. It measures drawing-backed slab soffit and associated formwork items, preserves provenance and audit history, and prevents unresolved observations from reaching the confirmed BOQ.
 
-It is the starting point for the Concolabs developer task. Your job is to add one element to it. See [Your task](#your-task).
-
-> [!IMPORTANT]
-> **How to take the task: use the template, do not fork.**
->
-> 1. Click the green **Use this template** button at the top of this page, then **Create a new repository**.
-> 2. Create it under your own GitHub account and set it to **Private**.
-> 3. Do all your work in your copy. Do not fork this repo and do not open pull requests here.
-> 4. When you are done, go to your repo's **Settings > Collaborators**, click **Add people** and invite **`Concolabs-Info`**.
-> 5. Paste your repo link under **Your links** on your Notion page.
->
-> A template copy is your own repo with a clean history. It is not linked back here, so other candidates cannot see your work, and you never need to share your GitHub username with us up front.
-
-> [!NOTE]
-> **Disclaimer.** This repository belongs to Concolabs Inc. and is shared only for the Concolabs hiring task. See [License and disclaimer](#license-and-disclaimer).
+See [submission answers](ANSWERS.md) and [task notes](TASK_NOTES.md) for the implemented rules, assumptions, test evidence and known limitations.
 
 ## How it works
 
@@ -134,6 +120,46 @@ Open http://localhost:3000. The bottom of the sidebar shows whether the agent is
 4. **Review:** fix any errors, then click **Confirm**.
 5. **BOQ:** see the grouped lines and download the CSV.
 
+## Slab formwork implementation
+
+This submission adds the `slab_formwork` element. It records drawing observations first and produces BOQ quantities only in deterministic backend code. Review confirmation is required before quantities can reach the BOQ.
+
+### Measurement behaviour
+
+| Subject | Implemented behaviour |
+| --- | --- |
+| Soffit | Measured as contact area in `m2`, grouped by slab thickness and, where verified, propping-height band. Flat slab top surface is not included. |
+| Exposed slab edge | Measured as a vertical formed face: `m` up to 500 mm high and `m2` above 500 mm. Beam-bounded and concrete-wall boundaries are excluded to avoid duplicate formwork. |
+| Opening edge | The opening perimeter is measured as formed edge work. An 800 x 600 mm opening therefore has a 2.8 m perimeter. |
+| Opening deduction | A void of 5 m2 or less is not deducted from soffit; a qualifying void above 5 m2 is deducted. The observation model keeps the qualifying and non-qualifying areas separate. |
+| Beams, columns and walls | Their supplied footprint deductions reduce slab soffit only when supported by drawing evidence. The validation layer flags inconsistent or unsupported boundary allocations. |
+| Steps, drops and slopes | Steps are classified by top or soffit location. Drop-soffit areas are separated from base soffit to avoid double count. Sloping soffit uses true area; flat slab tops remain outside formwork. |
+
+### Safety and auditability
+
+- Every active slab observation needs verified source-page/storey provenance.
+- Agent slab observations need an individual panel geometry box; a broad agent target scope is not panel geometry.
+- Exact, partial and contained geometry overlaps block Review. Records with an unresolved same-bay claim and no panel geometry also block Review.
+- Agent reruns retire superseded same-or-containing scopes with an audit reason rather than deleting prior records. Storey and page scopes remain isolated.
+- Missing clear propping height is a warning, not an inferred value.
+
+### Important files
+
+| Location | Responsibility |
+| --- | --- |
+| `backend/app/modules/takeoff/elements/slab_formwork.py` | Observation model, quantify and validation rules. |
+| `backend/app/modules/takeoff/observations.py` | Storage, lifecycle retirement and scoped agent replacement. |
+| `backend/app/modules/takeoff/pipeline.py` | Provenance, geometry and overlap gates before Review/BOQ. |
+| `backend/app/modules/review/service.py` | Confirmation status and provenance evidence. |
+| `agent-runtime/prompts/slab_formwork.md` | Drawing-reading instructions for individual panel geometry. |
+| `backend/tests/test_slab_formwork.py` | Calculation, opening, boundary and overlap regression coverage. |
+
+### Inputs, outputs and limits
+
+All dimensions are stored in metres, rendered-page geometry is pixel-based, and quantities are output in `m`, `m2` or `m3` as applicable. The BOQ output retains an observation ID and calculation basis for traceability.
+
+The referenced Concolabs measurement brief PDF is not present in this repository. The NRM item references and threshold treatment are therefore documented from the implemented rule set and tests; they should be checked against the supplied brief before contractual use. Irregular panel polygons are represented by a bounding box plus optional gross area rather than a persisted polygon model. Where the drawing does not establish a boundary, the record is blocked for QS correction instead of being inferred.
+
 ## How an element works
 
 Every element follows the same contract, in `backend/app/modules/takeoff/contracts.py`:
@@ -240,19 +266,9 @@ npm --prefix frontend run typecheck; npm --prefix frontend run lint   # frontend
 
 GitHub Actions runs all of them on every push.
 
-## Your task
+## Submission scope
 
-Your Notion page explains which element to build and links the brief or videos to follow.
-
-1. Create your private copy with **Use this template**, as shown in [How to take the task](#boq-task-core) at the top. Do not fork.
-2. Add your element by following [Add an element](#add-an-element). Model what a quantity surveyor would read from the drawings, then write `quantify` and `check` to follow the measurement rules in your brief.
-3. Write tests that show your quantities are right.
-4. Where your drawings allow it, read sizes and text from the PDF itself. See [Reading the PDF deterministically](#reading-the-pdf-deterministically).
-5. Add an agent prompt for your element and try it on a real drawing.
-6. Fill in `ANSWERS.md` with your assumptions and notes.
-7. Invite **`Concolabs-Info`** as a collaborator on your repo and paste the link under **Your links** on your Notion page.
-
-Small, clear commits are welcome.
+The implemented element is `slab_formwork`. Its element model, calculations, validation, agent prompt, Review integration and BOQ output are covered by the repository test suites. The PDF-vector facilities described below are used to retain drawing evidence and avoid relying on screenshot-only interpretation.
 
 ### You can change the base
 

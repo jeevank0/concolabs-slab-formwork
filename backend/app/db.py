@@ -58,7 +58,14 @@ CREATE TABLE IF NOT EXISTS observations (
     source TEXT NOT NULL,
     geometry_json TEXT,
     values_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    source_page_id TEXT,
+    provenance_status TEXT NOT NULL DEFAULT 'unresolved',
+    provenance_evidence TEXT,
+    agent_scope_json TEXT,
+    lifecycle_status TEXT NOT NULL DEFAULT 'active',
+    retirement_reason TEXT,
+    retired_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS confirmations (
@@ -82,6 +89,48 @@ def connect(path: Path) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # Backward-compatible migration for existing observations table
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(observations)").fetchall()]
+    if "source_page_id" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN source_page_id TEXT")
+    if "provenance_status" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN provenance_status TEXT NOT NULL DEFAULT 'unresolved'")
+    if "provenance_evidence" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN provenance_evidence TEXT")
+    if "agent_scope_json" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN agent_scope_json TEXT")
+    if "lifecycle_status" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'active'")
+    if "retirement_reason" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN retirement_reason TEXT")
+    if "retired_at" not in cols:
+        conn.execute("ALTER TABLE observations ADD COLUMN retired_at TEXT")
+
+    # 1. Backfill source_page_id from geometry_json if present
+    conn.execute(
+        "UPDATE observations "
+        "SET source_page_id = json_extract(geometry_json, '$.page_id') "
+        "WHERE source_page_id IS NULL AND geometry_json IS NOT NULL"
+    )
+    conn.execute(
+        "UPDATE observations "
+        "SET source_page_id = json_extract(agent_scope_json, '$.page_id') "
+        "WHERE source_page_id IS NULL AND agent_scope_json IS NOT NULL"
+    )
+    conn.execute(
+        "UPDATE observations "
+        "SET provenance_status = 'verified', "
+        "provenance_evidence = 'Observation geometry on source page ' || source_page_id "
+        "WHERE geometry_json IS NOT NULL AND source_page_id IS NOT NULL "
+        "AND provenance_status = 'unresolved'"
+    )
+    conn.execute(
+        "UPDATE observations "
+        "SET provenance_status = 'verified', "
+        "provenance_evidence = 'Agent target scope on page ' || source_page_id || '; storey ' || storey "
+        "WHERE agent_scope_json IS NOT NULL AND source_page_id IS NOT NULL AND storey IS NOT NULL "
+        "AND provenance_status = 'unresolved'"
+    )
     conn.commit()
 
 
