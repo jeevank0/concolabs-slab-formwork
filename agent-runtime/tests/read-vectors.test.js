@@ -43,3 +43,16 @@ test("read_vectors reports backend failures as a tool error", async () => {
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /404/);
 });
+
+test("read_vectors accepts bbox array and inverted coordinates and defaults page_id from request", async () => {
+  const seen = {};
+  const backend = {
+    async vectors(pageId, bbox) {
+      Object.assign(seen, { pageId, bbox });
+      return VECTORS;
+    },
+  };
+  const result = await run({ bbox: [500, 600, 100, 200] }, { backend, request: { page_id: "from_req" } });
+  assert.equal(result.isError, false);
+  assert.deepEqual(seen, { pageId: "from_req", bbox: [100, 200, 500, 600] });
+});

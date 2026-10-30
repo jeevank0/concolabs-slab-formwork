@@ -28,6 +28,9 @@ class ReviewRow(BaseModel):
     observation_count: int
     error_count: int
     warning_count: int
+    provenance_status: Literal["not_applicable", "verified", "unresolved", "mixed"]
+    provenance_evidence: list[str]
+    retired_observation_count: int = 0
 
 
 def observations_hash(observations: list[ObservationRecord]) -> str:
@@ -68,6 +71,32 @@ def review_rows(conn: sqlite3.Connection, project_id: str) -> list[ReviewRow]:
     rows = []
     for spec in registry.all_specs():
         result = run_element(conn, project_id, spec.key)
+        frame = latest_frame(conn, project_id)
+        retired_count = 0
+        if frame is not None:
+            retired_count = conn.execute(
+                "SELECT COUNT(*) FROM observations WHERE project_id = ? AND element = ? "
+                "AND frame_version = ? AND lifecycle_status = 'retired'",
+                (project_id, spec.key, frame.version),
+            ).fetchone()[0]
+        statuses = {observation.provenance_status for observation in result.observations}
+        has_provenance_error = any(issue.code == "provenance_unverified" for issue in result.issues)
+        if not statuses:
+            provenance_status = "not_applicable"
+        elif has_provenance_error and statuses == {"verified"}:
+            provenance_status = "unresolved"
+        elif statuses == {"verified"}:
+            provenance_status = "verified"
+        elif statuses == {"unresolved"}:
+            provenance_status = "unresolved"
+        else:
+            provenance_status = "mixed"
+        provenance_evidence = sorted(
+            {
+                observation.provenance_evidence or "No provenance evidence recorded."
+                for observation in result.observations
+            }
+        )
         rows.append(
             ReviewRow(
                 element=spec.key,
@@ -76,6 +105,9 @@ def review_rows(conn: sqlite3.Connection, project_id: str) -> list[ReviewRow]:
                 observation_count=len(result.observations),
                 error_count=sum(issue.severity == "error" for issue in result.issues),
                 warning_count=sum(issue.severity == "warning" for issue in result.issues),
+                provenance_status=provenance_status,
+                provenance_evidence=provenance_evidence,
+                retired_observation_count=retired_count,
             )
         )
     return rows

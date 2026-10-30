@@ -36,6 +36,21 @@ test("submit maps a 409 frame change to ok false", async () => {
   assert.deepEqual(result, { ok: false, errors: [{ detail: "The frame changed" }] });
 });
 
+test("submit carries explicit empty-replacement storeys", async () => {
+  const seen = {};
+  await client(200, { ids: [] }, seen).submitObservations(
+    "p1", "el", 3, [], { page_id: "pg1", bbox: [1, 2, 3, 4] }, true, "No slabs", ["Ground"],
+  );
+  assert.deepEqual(JSON.parse(seen.body), {
+    frame_version: 3,
+    observations: [],
+    no_elements_found: true,
+    reason: "No slabs",
+    replace_storeys: ["Ground"],
+    replace_scope: { page_id: "pg1", bbox: [1, 2, 3, 4] },
+  });
+});
+
 test("other failures throw with the backend detail", async () => {
   await assert.rejects(client(500, { detail: "db locked" }).getFrame("p1"), /Backend returned 500: "db locked"/);
 });

@@ -31,6 +31,13 @@ export type ObservationRecord = {
   storey: string | null;
   source: "agent" | "manual";
   geometry: Geometry | null;
+  source_page_id: string | null;
+  provenance_status: "verified" | "unresolved";
+  provenance_evidence: string | null;
+  lifecycle_status: "active" | "retired";
+  retirement_reason: string | null;
+  retired_at: string | null;
+  agent_scope: Geometry | null;
   values: Record<string, unknown>;
   created_at: string;
 };
@@ -102,6 +109,9 @@ export type ReviewRow = {
   observation_count: number;
   error_count: number;
   warning_count: number;
+  provenance_status: "not_applicable" | "verified" | "unresolved" | "mixed";
+  provenance_evidence: string[];
+  retired_observation_count: number;
 };
 
 export type BoqLine = {

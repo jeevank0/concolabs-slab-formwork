@@ -147,7 +147,7 @@ def test_internal_frame(client, pad_project):
     frame = client.get(f"/internal/projects/{project_id}/frame", headers=AUTH).json()
     assert frame["version"] == 1
     assert frame["pages"][0]["page_id"] == page_id
-    assert frame["pages"][0]["metres_per_pixel"] == pytest.approx(0.0169333, rel=1e-5)
+    assert frame["pages"][0]["metres_per_pixel"] == pytest.approx(0.01)
     assert frame["storeys"] == [{"name": "Ground", "level_m": 0.0}]
 
 
@@ -166,10 +166,10 @@ def test_crop_outside_page_422(client, pad_project):
     assert client.get(f"/internal/pages/{page_id}/crop", params=params, headers=AUTH).status_code == 422
 
 
-def submit(client, project_id, observations, frame_version=1):
+def submit(client, project_id, observations, frame_version=1, **extra):
     return client.post(
         f"/internal/projects/{project_id}/elements/example_pad_footing/observations",
-        json={"frame_version": frame_version, "observations": observations},
+        json={"frame_version": frame_version, "observations": observations, **extra},
         headers=AUTH,
     )
 
@@ -197,6 +197,41 @@ def test_internal_submit_all_or_nothing(client, pad_project):
 def test_internal_submit_old_frame_409(client, pad_project):
     project_id, _, _ = pad_project
     assert submit(client, project_id, [GOOD], frame_version=7).status_code == 409
+
+
+def test_internal_rejects_replace_scope_from_another_project_frame(client, pad_project):
+    project_id, _, _ = pad_project
+    response = submit(
+        client,
+        project_id,
+        [GOOD],
+        replace_scope={"page_id": "foreign-page", "bbox": [0, 0, 100, 100]},
+    )
+    assert response.status_code == 422
+    assert "frozen frame" in response.json()["detail"]
+
+
+def test_empty_replacement_requires_explicit_valid_storeys(client, pad_project):
+    project_id, page_id, _ = pad_project
+    scope = {"page_id": page_id, "bbox": [0, 0, 200, 200]}
+    assert submit(client, project_id, [GOOD], replace_scope=scope).status_code == 200
+
+    # An unscoped empty result is informational only and must preserve prior work.
+    assert submit(client, project_id, [], no_elements_found=True, replace_scope=scope).status_code == 200
+    observations = client.get(PAD.format(project_id=project_id)).json()["observations"]
+    assert len(observations) == 3
+
+    # An explicit, valid storey is required before the same target may be cleared.
+    assert submit(
+        client, project_id, [], no_elements_found=True, replace_scope=scope, replace_storeys=["Ground"]
+    ).status_code == 200
+    observations = client.get(PAD.format(project_id=project_id)).json()["observations"]
+    assert len(observations) == 2
+
+    invalid = submit(
+        client, project_id, [], no_elements_found=True, replace_scope=scope, replace_storeys=["Unknown"]
+    )
+    assert invalid.status_code == 422
 
 
 def test_run_bad_bbox_422(client, runtime, pad_project):

@@ -3,7 +3,8 @@ import test from "node:test";
 
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 
-import { buildSystemPrompt, runSession } from "../src/run.js";
+import { buildSystemPrompt, readPromptFile, runSession } from "../src/run.js";
+import * as submitObservations from "../src/tools/submit-observations.js";
 
 const SCHEMA = {
   title: "PadFooting",
@@ -110,7 +111,10 @@ test("fails after two rejected submits and nothing is saved", async () => {
 });
 
 test("fails when the agent stops without submitting", async () => {
-  const { result, events } = run([fauxAssistantMessage([fauxText("I see a footing.")])], fakeBackend());
+  const { result, events } = run(
+    [fauxAssistantMessage([fauxText("I see a footing.")]), fauxAssistantMessage([fauxText("Still no tool call.")])],
+    fakeBackend(),
+  );
   assert.deepEqual(await result, { status: "failed", reason: "agent stopped without submitting" });
   assert.deepEqual(events.find((e) => e.type === "text"), { type: "text", text: "I see a footing." });
 });
@@ -186,4 +190,93 @@ test("an unsupported model error tells you how to pick one", async () => {
   assert.equal(status, "failed");
   assert.match(reason, /not supported/);
   assert.match(reason, /npm run models/);
+});
+
+test("submitting empty observations is rejected with actionable error to inspect full page and General Notes", async () => {
+  const backend = fakeBackend();
+  const state = { accepted: null, failedSubmits: 0 };
+  const toolResult = await submitObservations.run({ observations: [] }, { backend, request: REQUEST, state });
+  assert.equal(toolResult.isError, true);
+  assert.match(toolResult.content[0].text, /No observations were submitted/);
+  assert.match(toolResult.content[0].text, /read_vectors on the page without bounding box coordinates/);
+  assert.match(toolResult.content[0].text, /General Notes/);
+  assert.equal(state.failedSubmits, 1);
+  assert.equal(state.accepted, null);
+  assert.equal(backend.saved.length, 0);
+});
+
+test("an empty submit followed by a valid submit succeeds in runSession", async () => {
+  const backend = fakeBackend();
+  const { result } = run(
+    [call("submit_observations", { observations: [] }), call("submit_observations", { observations: GOOD })],
+    backend,
+  );
+  assert.equal((await result).status, "accepted");
+  assert.deepEqual(backend.saved, GOOD);
+});
+
+test("two empty submits fail the session rather than falsely accepting", async () => {
+  const backend = fakeBackend();
+  const { result } = run(
+    [call("submit_observations", { observations: [] }), call("submit_observations", { observations: [] })],
+    backend,
+  );
+  assert.deepEqual(await result, { status: "failed", reason: "observations were rejected twice" });
+  assert.equal(backend.saved.length, 0);
+});
+
+test("slab formwork prompt instructs reading whole-page text and General Notes when missing from plan box", async () => {
+  const prompt = await readPromptFile("slab_formwork.md");
+  assert.match(prompt, /read_vectors\(\{ page_id \}\)/);
+  assert.match(prompt, /GENERAL NOTES/);
+  assert.match(prompt, /Slab thickness: 150 mm/);
+  assert.match(prompt, /Never submit an empty observations list without a reason/);
+  assert.match(prompt, /Do NOT override more specific bay annotations/);
+  assert.match(prompt, /no_elements_found/);
+  assert.match(prompt, /Grid dimensions vs slab boundaries/);
+  assert.match(prompt, /Multiple slab thickness zones across floor/);
+  assert.match(prompt, /Central core, stair, and service bays/);
+  assert.match(prompt, /Propping height vs datum elevations/);
+});
+
+test("submitting empty observations with no_elements_found and reason succeeds cleanly without error", async () => {
+  const backend = fakeBackend();
+  const state = { accepted: null, failedSubmits: 0 };
+  const reason = "Page 1 is titled 'Columns & Walls up to 1st Floor' and contains no slab formwork";
+  const toolResult = await submitObservations.run(
+    { observations: [], no_elements_found: true, reason },
+    { backend, request: REQUEST, state },
+  );
+  assert.equal(toolResult.isError, false);
+  assert.match(toolResult.content[0].text, /Reported no suitable .*pad_footing elements on target page/);
+  assert.equal(state.failedSubmits, 0);
+  assert.deepEqual(state.accepted, []);
+  assert.equal(state.reason, reason);
+  assert.equal(backend.saved.length, 0);
+});
+
+test("an empty no-elements result is rejected when the backend rejects it", async () => {
+  const backend = fakeBackend({ accept: false });
+  const state = { accepted: null, failedSubmits: 0 };
+  const toolResult = await submitObservations.run(
+    { observations: [], no_elements_found: true, reason: "No slabs", replace_storeys: ["Ground"] },
+    { backend, request: REQUEST, state },
+  );
+  assert.equal(toolResult.isError, true);
+  assert.equal(state.accepted, null);
+  assert.equal(state.failedSubmits, 1);
+});
+
+test("runSession accepts empty observations when no_elements_found is true", async () => {
+  const backend = fakeBackend();
+  const reason = "Drawing is a foundation plan with no slabs";
+  const { result } = run(
+    [call("submit_observations", { observations: [], no_elements_found: true, reason })],
+    backend,
+  );
+  const res = await result;
+  assert.equal(res.status, "accepted");
+  assert.deepEqual(res.ids, []);
+  assert.equal(res.reason, reason);
+  assert.equal(backend.saved.length, 0);
 });

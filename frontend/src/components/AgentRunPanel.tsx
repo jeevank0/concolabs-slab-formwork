@@ -36,7 +36,12 @@ export function AgentRunPanel({ runId, onFinished }: { runId: string; onFinished
       source.close();
       add(
         data.status === "accepted"
-          ? { kind: "result", text: `Saved ${data.ids.length} observation(s). Check them before confirming.` }
+          ? {
+              kind: "result",
+              text: data.ids?.length
+                ? `Saved ${data.ids.length} observation(s). Check them before confirming.`
+                : `Finished: ${data.reason || "No observations saved on this page."}`,
+            }
           : { kind: "error", text: data.reason },
       );
       setDone(true);
